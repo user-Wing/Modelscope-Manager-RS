@@ -1,0 +1,27 @@
+[package]
+name = "manager-integrations"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+hmac = "0.12"
+httpdate = "1"
+modelscope-client = { path = "../modelscope-client" }
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+tiny_http = "0.12"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+windows = { version = "0.62", features = [
+    "Win32_NetworkManagement_WNet",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }

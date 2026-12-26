@@ -1,0 +1,8 @@
+/target/
+/data/
+/dist/
+*.log
+*.pdb
+/embedded-tools/*
+!/embedded-tools/aria2-next/
+!/embedded-tools/7zip-zstd/

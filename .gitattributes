@@ -1,0 +1,6 @@
+* text=auto eol=lf
+embedded-tools/** -text
+licenses/** -text
+*.exe binary
+*.dll binary
+*.ico binary

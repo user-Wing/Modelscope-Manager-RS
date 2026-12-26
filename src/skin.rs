@@ -1,0 +1,222 @@
+use crate::data::{ini, validate_path};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+#[derive(Clone, Default)]
+pub struct Skin {
+    pub name: String,
+    pub mode: String,
+    pub color: String,
+    pub random: bool,
+    pub top: String,
+    pub bottom: String,
+    pub pictures: Vec<(String, String)>,
+    pub dir: PathBuf,
+    pub auto: String,
+    pub accent: u32,
+}
+fn picture(p: &Path) -> bool {
+    matches!(
+        p.extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .as_str(),
+        "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp"
+    ) && p
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 10 * 1024 * 1024)
+}
+fn safe(name: &str) -> bool {
+    !name.contains('/') && validate_path(name).is_ok()
+}
+impl Skin {
+    pub fn load(data: &Path, folder: &str) -> Self {
+        let dir = data
+            .join("skin")
+            .join(if safe(folder) { folder } else { "current" });
+        let raw = fs::read_to_string(dir.join("skin.ini")).unwrap_or_default();
+        let map = ini(&raw);
+        let get = |k: &str, d: &str| map.get(k).cloned().unwrap_or_else(|| d.into());
+        let mut s = Self {
+            name: get("skin_name", "初始主题"),
+            mode: get("color_mode", "system"),
+            color: get("color", "#5063DE"),
+            random: get("random_bg", "0") == "1",
+            top: get("top_note", ""),
+            bottom: get("bottom_note", ""),
+            auto: get("auto_color_image", ""),
+            dir,
+            ..Default::default()
+        };
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=')
+                && safe(k)
+                && picture(&s.dir.join(k))
+            {
+                s.pictures.push((k.to_string(), v.to_string()));
+            }
+        }
+        s.refresh();
+        s
+    }
+    pub fn refresh(&mut self) {
+        self.accent =
+            u32::from_str_radix(self.color.trim_start_matches('#'), 16).unwrap_or(0x5063de);
+        if self.color == "auto"
+            && let Some((file, _)) = self
+                .pictures
+                .iter()
+                .find(|(x, _)| *x == self.auto)
+                .or(self.pictures.first())
+            && let Ok(img) = image::open(self.dir.join(file))
+        {
+            let mut rgb = [0u8; 3];
+            let mut max = -1.;
+            for p in img.thumbnail(48, 48).to_rgb8().pixels() {
+                let hi = *p.0.iter().max().unwrap() as f32;
+                let lo = *p.0.iter().min().unwrap() as f32;
+                let score = hi - lo - ((hi + lo) * 0.5 - 135.).abs();
+                if score > max {
+                    max = score;
+                    rgb = p.0
+                }
+            }
+            if max > 0. {
+                self.accent = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]])
+            }
+        }
+    }
+    pub fn save(&mut self) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let mut text = format!(
+            "skin_name={}\ncolor_mode={}\ncolor={}\nauto_color_image={}\nrandom_bg={}\ntop_note={}\nbottom_note={}\n",
+            self.name,
+            self.mode,
+            self.color,
+            self.auto,
+            u8::from(self.random),
+            self.top,
+            self.bottom
+        );
+        for (p, v) in &self.pictures {
+            text.push_str(&format!("{p}={v}\n"))
+        }
+        fs::write(self.dir.join("skin.ini"), text)?;
+        self.refresh();
+        Ok(())
+    }
+    pub fn background(&self, page: i32, seed: usize) -> Option<(PathBuf, i32)> {
+        if self.random && !self.pictures.is_empty() {
+            return Some((
+                self.dir.join(&self.pictures[seed % self.pictures.len()].0),
+                100,
+            ));
+        }
+        for (name, mapping) in &self.pictures {
+            for part in mapping.split(',') {
+                let mut it = part.trim().split('#');
+                if it.next().and_then(|x| x.parse::<i32>().ok()) == Some(page) {
+                    return Some((
+                        self.dir.join(name),
+                        it.next()
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .unwrap_or(100)
+                            .clamp(20, 180),
+                    ));
+                }
+            }
+        }
+        None
+    }
+    pub fn add(&mut self, p: &Path, map: String) -> Result<()> {
+        ensure!(picture(p), "请选择不超过 10 MiB 的背景图片");
+        fs::create_dir_all(&self.dir)?;
+        let name = p
+            .file_name()
+            .context("图片名称无效")?
+            .to_string_lossy()
+            .into_owned();
+        ensure!(safe(&name) && !name.contains('='), "请更换图片名");
+        let out = self.dir.join(&name);
+        if !out.exists() {
+            fs::copy(p, out)?;
+        } else {
+            ensure!(out.canonicalize()? == p.canonicalize()?, "已有同名图片")
+        }
+        self.pictures.retain(|(x, _)| *x != name);
+        self.pictures.push((name, map));
+        self.save()
+    }
+}
+pub fn import_folder(data: &Path, dir: &Path) -> Result<String> {
+    ensure!(dir.join("skin.ini").is_file(), "未找到 skin.ini");
+    let name = dir
+        .file_name()
+        .context("请选择皮肤文件夹")?
+        .to_string_lossy()
+        .to_string();
+    ensure!(safe(&name), "皮肤名称无效");
+    let mut folder = name.clone();
+    let root = data.join("skin");
+    let mut i = 1;
+    while root.join(&folder).exists() {
+        folder = format!("{name}-{i}");
+        i += 1
+    }
+    let out = root.join(&folder);
+    fs::create_dir_all(&out)?;
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_file() && (e.file_name() == "skin.ini" || picture(&e.path())) {
+            fs::copy(e.path(), out.join(e.file_name()))?;
+        }
+    }
+    Ok(folder)
+}
+pub fn seven(app: &Path) -> Command {
+    let mut c = Command::new(app.join("embedded-tools/7zip-zstd/7z.exe"));
+    c.creation_flags(0x08000000);
+    c
+}
+pub fn extract(app: &Path, p: &Path) -> Result<String> {
+    let t = tempfile::tempdir()?;
+    let listing = seven(app)
+        .args(["l", "-slt", "-ba", "-sccUTF-8", "-p-", "--"])
+        .arg(p)
+        .output()?;
+    ensure!(listing.status.success(), "无法查看皮肤包");
+    let mut total = 0u64;
+    for l in String::from_utf8(listing.stdout)?.lines() {
+        if let Some(x) = l.strip_prefix("Path = ") {
+            validate_path(&x.replace('\\', "/"))?;
+        }
+        ensure!(
+            !l.contains(" Link = ") && !l.contains("Reparse"),
+            "不支持链接"
+        );
+        if let Some(s) = l.strip_prefix("Size = ") {
+            total = total.saturating_add(s.parse()?);
+        }
+    }
+    ensure!(total < 300 * 1024 * 1024, "皮肤包过大");
+    ensure!(
+        seven(app)
+            .args(["e", "-aos", "-p-", "-r", "-y"])
+            .arg(format!("-o{}", t.path().display()))
+            .arg("--")
+            .arg(p)
+            .args([
+                "skin.ini", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.gif", "*.webp"
+            ])
+            .output()?
+            .status
+            .success(),
+        "解压失败"
+    );
+    import_folder(&app.join("data"), t.path())
+}
