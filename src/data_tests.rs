@@ -270,6 +270,54 @@ fn migration_is_read_only_idempotent_and_skips_foreign_accounts() -> Result<()> 
 }
 
 #[test]
+fn default_skin_has_release_notes_without_background_and_respects_edits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path();
+    let config = Config::load(data)?;
+    let mut skin = Skin::load(data, &config.skin);
+    assert_eq!(skin.name, "默认皮肤");
+    assert_eq!(
+        skin.top,
+        "ModelScope Manager - An Open Mind is the Best Way to Look at the World."
+    );
+    assert_eq!(
+        skin.bottom,
+        "上传速度：[US] | 下载速度：[DS] | [VER] | CPU占用：[CPU] | 内存占用：[RAM] | 全局上传：[AU] | 全局下载 [AD]"
+    );
+    assert!(skin.pictures.is_empty() && !skin.random);
+    assert!((-1..=6).all(|page| skin.background(page, 0).is_none()));
+    skin.top.clear();
+    skin.bottom = "custom".into();
+    skin.save()?;
+    let saved = Skin::load(data, &config.skin);
+    assert!(saved.top.is_empty());
+    assert_eq!(saved.bottom, "custom");
+    Ok(())
+}
+
+#[test]
+fn old_current_skin_remains_available_alongside_the_default() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path();
+    fs::create_dir_all(data.join("skin/current"))?;
+    fs::write(
+        data.join("skin/current/skin.ini"),
+        "skin_name=旧主题\ntop_note=existing\n",
+    )?;
+    let config = Config::load(data)?;
+    assert_eq!(config.skin, "current");
+    assert_eq!(Skin::load(data, &config.skin).top, "existing");
+    assert_eq!(
+        crate::skin::choices(data),
+        [
+            ("default".into(), "默认皮肤".into()),
+            ("current".into(), "旧主题".into())
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn skin_maps_pages_limits_images_and_avoids_overwrite() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let source = tmp.path().join("night");

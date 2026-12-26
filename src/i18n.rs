@@ -178,6 +178,7 @@ pub fn tr(s: String) -> String {
         "常规" => "General",
         "程序版本" => "App version",
         "初始主题" => "Default theme",
+        "默认皮肤" => "Default theme",
         "传输" => "Transfers",
         "传输列表" => "Transfers",
         "传输限速" => "Speed limits",

@@ -6,6 +6,39 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+pub const DEFAULT: &str = "default";
+const DEFAULT_INI: &str = include_str!("../assets/default-skin.ini");
+
+// Read only names when the menu opens. Loading an entire skin can decode its wallpaper.
+pub fn choices(data: &Path) -> Vec<(String, String)> {
+    let mut names = std::collections::BTreeMap::new();
+    names.insert(DEFAULT.to_owned(), ini(DEFAULT_INI)["skin_name"].clone());
+    if let Ok(entries) = fs::read_dir(data.join("skin")) {
+        for entry in entries.flatten() {
+            let Ok(folder) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !safe(&folder) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(entry.path().join("skin.ini")) {
+                let name = ini(&raw)
+                    .remove("skin_name")
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| folder.clone());
+                let key = if folder.eq_ignore_ascii_case(DEFAULT) {
+                    DEFAULT.into()
+                } else {
+                    folder
+                };
+                names.insert(key, name);
+            }
+        }
+    }
+    let mut items: Vec<_> = names.into_iter().collect();
+    items.sort_by_key(|(folder, _)| folder != DEFAULT);
+    items
+}
 #[derive(Clone, Default)]
 pub struct Skin {
     pub name: String,
@@ -39,11 +72,21 @@ impl Skin {
         let dir = data
             .join("skin")
             .join(if safe(folder) { folder } else { "current" });
-        let raw = fs::read_to_string(dir.join("skin.ini")).unwrap_or_default();
+        let raw = fs::read_to_string(dir.join("skin.ini")).unwrap_or_else(|_| {
+            if folder == DEFAULT {
+                DEFAULT_INI.to_owned()
+            } else {
+                String::new()
+            }
+        });
         let map = ini(&raw);
         let get = |k: &str, d: &str| map.get(k).cloned().unwrap_or_else(|| d.into());
         let mut s = Self {
-            name: get("skin_name", "初始主题"),
+            name: map
+                .get("skin_name")
+                .filter(|n| !n.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| folder.into()),
             mode: get("color_mode", "system"),
             color: get("color", "#5063DE"),
             random: get("random_bg", "0") == "1",

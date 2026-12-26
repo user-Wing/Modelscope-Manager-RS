@@ -523,6 +523,64 @@ fn settings_schedule_edits_persist_and_rows_reindex(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn theme_dropdown_selects_by_folder_and_persists_across_reloads(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme;
+    with_explorer(cx, |ui, manager| {
+        click(ui, "page-0");
+        click(ui, "settings-tab-3");
+        let data = ui.update(|_, cx| manager.read(cx).data.clone());
+        let original = ui.update(|_, cx| manager.read(cx).c.skin.clone());
+        click(ui, "skin-picker");
+        ui.run_until_parked();
+        assert!(ui.debug_bounds("skin-choice-default").is_some());
+        ui.update(|w, cx| w.press("escape", cx));
+        ui.run_until_parked();
+        for (folder, mode) in [("A", "light"), ("B", "dark")] {
+            let dir = data.join("skin").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("skin.ini"),
+                format!(
+                    "skin_name=测试主题\ncolor_mode={mode}\ntop_note={folder}\nbottom_note={mode}\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(data.join("skin/empty")).unwrap();
+        click(ui, "skin-picker");
+        ui.run_until_parked();
+        assert!(ui.debug_bounds("skin-choice-empty").is_none());
+        assert!(ui.debug_bounds("skin-choice-A").is_some());
+        assert!(ui.debug_bounds("skin-choice-B").is_some());
+        ui.update(|_, cx| assert_eq!(manager.read(cx).c.skin, original));
+        for (id, folder, dark) in [("skin-choice-B", "B", true), ("skin-choice-A", "A", false)] {
+            click(ui, id);
+            ui.run_until_parked();
+            ui.update(|_, cx| {
+                let s = manager.read(cx);
+                assert_eq!(s.c.skin, folder);
+                assert_eq!(s.skin.top, folder);
+                assert_eq!(cx.theme().is_dark(), dark);
+                let saved = Config::load(&data).unwrap();
+                assert_eq!(saved.skin, folder);
+                assert_eq!(crate::Skin::load(&data, &saved.skin).bottom, s.skin.bottom);
+            });
+            click(ui, "skin-picker");
+            ui.run_until_parked();
+        }
+        click(ui, "skin-choice-default");
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let s = manager.read(cx);
+            assert_eq!(s.c.skin, original);
+            assert_eq!(s.skin.name, "默认皮肤");
+            assert!(s.skin.pictures.is_empty());
+            assert_eq!(Config::load(&data).unwrap().skin, original);
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn settings_close_behavior_and_disclosures_in_both_themes(cx: &mut TestAppContext) {
     use crate::tray::CloseBehavior;
     use gpui_kit::component::ActiveTheme;

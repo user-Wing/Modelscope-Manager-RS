@@ -347,8 +347,13 @@ impl Config {
         if s.dav_port == 0 {
             s.dav_port = 9867
         }
-        if c.skin.is_empty() {
-            c.skin = "current".into()
+        if c.skin.is_empty() || c.skin == "current" {
+            c.skin = if data.join("skin/current/skin.ini").is_file() {
+                "current"
+            } else {
+                crate::skin::DEFAULT
+            }
+            .into();
         }
         Ok(c)
     }

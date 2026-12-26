@@ -478,9 +478,7 @@ impl Manager {
                             .gap_2()
                             .flex_none()
                             .child(strong(i18n::tr("当前皮肤".into()), 14., p.fg).w(px(145.)))
-                            .child(txt(&sk.name, 14., p.accent))
-                            .child(spacer())
-                            .child(self.btn("切换", "repeat", "skin-next", false, cx))
+                            .child(div().flex_1().min_w_0().child(self.skin_picker(cx)))
                             .child(self.btn("编辑主题", "palette", "skin-edit", false, cx)),
                     )
                     .child(o(
@@ -638,12 +636,91 @@ impl Manager {
                     .child(self.btn("检查更新", "refresh-cw", "update", true, cx)),
             )
     }
+    fn skin_picker(&self, cx: &Cx) -> impl IntoElement {
+        use gpui_kit::component::{
+            button::{Button, ButtonVariants as _},
+            menu::{DropdownMenu, PopupMenuItem},
+        };
+        let p = self.pal(cx);
+        let owner = cx.weak_entity();
+        let data = self.data.clone();
+        let current = self.c.skin.clone();
+        Button::new("skin-picker")
+            .ghost()
+            .debug_selector(|| "skin-picker".into())
+            .w_full()
+            .h(px(32.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(p.panel))
+            .child(
+                row()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_2()
+                    .child(ico("palette", 15., p.accent))
+                    .child(
+                        txt(i18n::tr(self.skin.name.clone()), 13., p.fg)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .when(current != skin::DEFAULT && current != self.skin.name, |r| {
+                        r.child(txt(&current, 12., p.muted).max_w(px(180.)))
+                    })
+                    .child(ico("chevron-down", 15., p.muted)),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(320.)).max_h(px(320.)).scrollable(true);
+                for (i, (folder, title)) in skin::choices(&data).into_iter().enumerate() {
+                    let owner = owner.clone();
+                    let checked = current == folder;
+                    let key = folder.clone();
+                    let title = i18n::tr(title);
+                    let label = format!("{title} ({folder})");
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            row()
+                                .id(("skin-choice", i))
+                                .debug_selector(|| format!("skin-choice-{key}"))
+                                .gap_2()
+                                .w(px(320.))
+                                .min_w_0()
+                                .child(txt(&title, 13., p.fg).flex_1().min_w_0())
+                                .child(txt(&key, 12., p.muted).max_w(px(140.)))
+                        })
+                        .accessibility_label(label)
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                if let Err(err) = s.set_skin(folder.clone(), cx) {
+                                    s.error(err);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                    );
+                }
+                menu
+            })
+    }
+
     fn set_skin(&mut self, name: String, cx: &mut Cx) -> Result<()> {
+        ensure!(
+            name == skin::DEFAULT
+                || self
+                    .data
+                    .join("skin")
+                    .join(&name)
+                    .join("skin.ini")
+                    .is_file(),
+            "未找到 skin.ini"
+        );
         self.c.skin = name;
         self.skin = Skin::load(&self.data, &self.c.skin);
+        self.skin_idx = 0;
         self.theme(cx);
-        self.save();
-        Ok(())
+        self.c.save(&self.data)
     }
     fn apply_setting_language(&self, w: &mut Window, cx: &mut Cx) {
         i18n::set_english(self.c.settings.english);
@@ -785,12 +862,6 @@ impl Manager {
             "random"=>{self.skin.random = !self.skin.random;self.skin.save()?}
             "mapping"=>self.ask(id,"页面映射与亮度","格式为 页码#亮度，多页用英文逗号分隔，亮度 20–180。",vec![("例如 1#80,2#65,3#100",self.skin.pictures[self.skin_idx].1.clone())],false,w,cx),
             "picture-remove"=>{self.skin.pictures.remove(self.skin_idx);self.skin.save()?;self.pal(cx).apply(cx)}
-            "skin-next"=>{
-                self.skin.save()?;
-                let mut dirs=fs::read_dir(self.data.join("skin"))?.flatten().filter(|d|d.path().join("skin.ini").is_file()).map(|d|d.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
-                dirs.sort();ensure!(!dirs.is_empty(),"请先导入皮肤");
-                let next=(dirs.iter().position(|x|*x==self.c.skin).unwrap_or(0)+1)%dirs.len();self.set_skin(dirs[next].clone(),cx)?
-            }
             "auto-update"=>self.c.settings.auto_update = !st.auto_update,
             "update"=>self.work("正在检查更新…",update::check,|s,v,_|{s.note(v.map_or("已是最新版本".into(),|v|format!("发现新版本 {v}，请前往设置中的维护页下载")));Ok(())}),
             "package"=>if self.updating.is_some(){self.ask(id,"安装更新","将关闭程序并替换便携版文件，保留 data 目录。",vec![],true,w,cx)}else{let app=self.app.clone();self.work("正在下载更新…",move||update::download(&app),|s,path,_|{s.updating=Some(path);s.note("更新已校验，点击安装并重启");Ok(())})},
