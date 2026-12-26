@@ -1,5 +1,7 @@
 # ModelScope Manager 2.0.0
 
+![源码版本 2.0.0](https://img.shields.io/badge/source-2.0.0-blue) ![Platform](https://img.shields.io/badge/platform-cross-platform) ![GPL-3.0](https://img.shields.io/badge/license-GPLv3-green)
+
 面向 Windows x64 的 ModelScope 模型与数据集管理器。使用 Rust、GPUI Kit 1.1.0 和独立的 ModelScope HTTP 客户端。GPL-3.0-only。
 
 [项目开发手册](Project.md) · [更新日志与 1.x 发布记录](Changelog.md)
