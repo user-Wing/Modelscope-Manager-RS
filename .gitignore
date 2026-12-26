@@ -5,4 +5,5 @@
 *.pdb
 /embedded-tools/*
 !/embedded-tools/aria2-next/
+/embedded-tools/aria2-next/aria2-next
 !/embedded-tools/7zip-zstd/

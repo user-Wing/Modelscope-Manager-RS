@@ -35,12 +35,15 @@ impl Default for DavMapping {
     }
 }
 
-#[derive(Clone, Debug)]
+type SnapshotReader = Arc<dyn Fn(&str) -> Option<Vec<FileEntry>> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct DavSource {
     pub client: Client,
     pub repo: Repo,
     pub public: bool,
     pub root: String,
+    pub snapshot: Option<SnapshotReader>,
 }
 
 /// Logical path shared by the gateway, mapping editor and offline preview.
@@ -163,9 +166,14 @@ const DIR: Meta = Meta {
 };
 
 type Index = BTreeMap<String, Meta>;
+struct Cached {
+    checked: Instant,
+    revision: Option<String>,
+    index: Arc<Index>,
+}
 struct Source {
     config: DavSource,
-    cache: Mutex<Option<(Instant, Arc<Index>)>>,
+    cache: Mutex<Option<Cached>>,
     folders: Mutex<BTreeSet<String>>,
 }
 
@@ -202,16 +210,34 @@ fn index_of(entries: Vec<FileEntry>) -> Index {
 
 impl Source {
     fn index(&self) -> Result<Arc<Index>> {
+        self.index_with(|| self.config.client.master_revision(&self.config.repo).ok())
+    }
+
+    fn index_with(&self, check: impl FnOnce() -> Option<String>) -> Result<Arc<Index>> {
         let mut cache = self.cache.lock().unwrap();
-        if let Some((stamp, data)) = &*cache
-            && stamp.elapsed() < Duration::from_secs(15)
+        if let Some(current) = &*cache
+            && current.checked.elapsed() < Duration::from_secs(15)
         {
-            return Ok(data.clone());
+            return Ok(current.index.clone());
         }
-        let mut entries = self
-            .config
-            .client
-            .list_files_with_dates(&self.config.repo)?;
+        // Only trust a snapshot after the mounted client confirms access to that commit.
+        let config = &self.config;
+        let revision = config.snapshot.as_ref().and_then(|_| check());
+        if let Some(current) = &mut *cache
+            && revision.is_some()
+            && current.revision == revision
+        {
+            current.checked = Instant::now();
+            return Ok(current.index.clone());
+        }
+        *cache = None;
+        let mut entries = match (&config.snapshot, revision.as_deref()) {
+            (Some(read), Some(rev)) => match read(rev) {
+                Some(files) => files,
+                None => config.client.index_files(&config.repo, rev, &|_, _| {})?,
+            },
+            _ => config.client.list_files_with_dates(&config.repo)?,
+        };
         for path in self.folders.lock().unwrap().iter() {
             entries.push(FileEntry {
                 path: path.clone(),
@@ -220,7 +246,11 @@ impl Source {
             });
         }
         let index = Arc::new(index_of(entries));
-        *cache = Some((Instant::now(), index.clone()));
+        *cache = Some(Cached {
+            checked: Instant::now(),
+            revision,
+            index: index.clone(),
+        });
         Ok(index)
     }
 }
@@ -408,7 +438,7 @@ impl Tree {
                     .cache
                     .try_lock()
                     .ok()
-                    .and_then(|cache| cache.as_ref()?.1.get(&location.remote).copied())
+                    .and_then(|cache| cache.as_ref()?.index.get(&location.remote).copied())
                     .unwrap_or(DIR)
             } else {
                 DIR
@@ -442,6 +472,7 @@ mod tests {
             repo: Repo::new("user/files", "dataset"),
             public: false,
             root: String::new(),
+            snapshot: Some(Arc::new(|_| Some(files()))),
         };
         let mapping = DavMapping {
             name: "media".into(),
@@ -459,7 +490,7 @@ mod tests {
         };
         let tree = Tree::new(vec![source], &[mapping])?;
         let loc = tree.locate("media/folder/c.txt").unwrap();
-        *loc.source.cache.lock().unwrap() = Some((Instant::now(), Arc::new(index_of(files()))));
+        loc.source.index_with(|| Some("v1".into()))?;
         assert_eq!(loc.remote, "a/b/c.txt");
         assert!(!loc.writable);
         let list = tree.children("media/folder")?;
@@ -488,6 +519,46 @@ mod tests {
         assert_eq!(tree.stat("datasets/user/files/a")?.unwrap().size, 10);
         assert!(tree.stat("media/folder/other.zip")?.is_none());
         assert!(tree.locate("datasets/user/files/a").unwrap().writable);
+        Ok(())
+    }
+
+    #[test]
+    fn gateway_revalidates_expired_trees_and_discards_invalidated_entries() -> Result<()> {
+        let source = DavSource {
+            client: Client::public(),
+            repo: Repo::new("user/files", "dataset"),
+            public: true,
+            root: "a/b".into(),
+            snapshot: Some(Arc::new(|rev| {
+                let mut entries = files();
+                if rev == "v2" {
+                    entries[0].path = "a/b/new.txt".into();
+                }
+                Some(entries)
+            })),
+        };
+        let path = dav_source_path(&source.repo, true, &source.root);
+        let tree = Tree::new(vec![source], &[])?;
+        let loc = tree.locate(&path).unwrap();
+        let src = loc.source;
+        let expire = || {
+            src.cache.lock().unwrap().as_mut().unwrap().checked -= Duration::from_secs(16);
+        };
+        let first = src.index_with(|| Some("v1".into()))?;
+        let warm = src.index_with(|| panic!("hot requests must not access the network"))?;
+        assert!(Arc::ptr_eq(&first, &warm));
+        expire();
+        let checked = src.index_with(|| Some("v1".into()))?;
+        assert!(Arc::ptr_eq(&first, &checked));
+        expire();
+        let changed = src.index_with(|| Some("v2".into()))?;
+        assert!(!Arc::ptr_eq(&first, &changed));
+        let children = tree.children(&path)?;
+        assert_eq!(children.len(), 1);
+        assert!(children.contains_key("new.txt"));
+        loc.invalidate();
+        let rebuilt = src.index_with(|| Some("v2".into()))?;
+        assert!(!Arc::ptr_eq(&changed, &rebuilt));
         Ok(())
     }
 

@@ -23,7 +23,6 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tiny_http::{Header, Request, Response, ResponseBox, Server, StatusCode};
-use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::HSTRING};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -546,15 +545,7 @@ impl State {
             if uploads.0 >= 2 {
                 return Ok(empty(503));
             }
-            let mut free = 0;
-            unsafe {
-                GetDiskFreeSpaceExW(
-                    &HSTRING::from(std::env::temp_dir().as_os_str()),
-                    Some(&mut free),
-                    None,
-                    None,
-                )?;
-            }
+            let free = fs2::available_space(std::env::temp_dir())?;
             if length + uploads.1 + 512 * 1024 * 1024 > free {
                 return Ok(empty(507));
             }
@@ -794,6 +785,7 @@ mod tests {
             repo: modelscope_client::Repo::new("account/album", "dataset"),
             public: false,
             root: String::new(),
+            snapshot: None,
         };
         let tree = Tree::new(vec![source.clone()], &[mapping.clone()])?;
         assert!(tree.mutable_alias("media/share/x").is_none());
@@ -846,6 +838,7 @@ mod tests {
             repo: modelscope_client::Repo::new("ARXChem/Software-List", "dataset"),
             public: true,
             root: "rclone".into(),
+            snapshot: None,
         };
         let alias = DavMapping {
             name: "media".into(),
@@ -932,6 +925,7 @@ mod tests {
                 repo: modelscope_client::Repo::new("ARXChem/Software-List", "dataset"),
                 public: false,
                 root: String::new(),
+                snapshot: None,
             }],
             vec![],
         )?;

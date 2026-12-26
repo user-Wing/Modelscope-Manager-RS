@@ -5,7 +5,11 @@ pub use avif::AvifOptions;
 mod folders;
 mod legacy;
 pub use folders::is_image_path;
+#[cfg(target_os = "linux")]
+mod secret;
 mod task;
+#[cfg(target_os = "linux")]
+pub use secret::{linux_data_dir, linux_secret};
 #[cfg(test)]
 mod tests;
 

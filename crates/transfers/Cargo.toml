@@ -16,6 +16,11 @@ time = { version = "0.3", features = ["local-offset"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
+manager-integrations = { path = "../integrations" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ring = "0.17"
+fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

@@ -439,14 +439,7 @@ impl Manager {
                 "[RT]",
                 &format!("{} min", self.started.elapsed().as_secs() / 60),
             )
-            .replace(
-                "[AUTH]",
-                if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0 {
-                    "admin"
-                } else {
-                    "user"
-                },
-            )
+            .replace("[AUTH]", if system::is_admin() { "admin" } else { "user" })
     }
     fn rail(&self, cx: &Cx) -> Div {
         let p = self.pal(cx);

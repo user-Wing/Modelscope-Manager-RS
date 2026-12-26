@@ -1,16 +1,24 @@
 use super::*;
+#[cfg(windows)]
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 pub(super) struct Selection {
     source: String,
     paths: Vec<String>,
     cut: bool,
+    #[cfg(windows)]
     shell: Option<shell_clipboard::Clipboard>,
+    #[cfg(windows)]
     sequence: u32,
 }
 
 impl Selection {
     pub fn is_current(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            true
+        }
+        #[cfg(windows)]
         match &self.shell {
             Some(shell) => shell.is_current(),
             None => self.sequence != 0 && unsafe { GetClipboardSequenceNumber() } == self.sequence,
@@ -50,56 +58,76 @@ impl Manager {
             .iter()
             .map(|i| self.files[*i].path.clone())
             .collect();
-        let files = self.files.clone();
-        let queue = self.queue.clone();
-        let key = m.key();
-        let public = m.public();
-        // Never fall back to the previous selection on a failed copy.
-        self.clipboard = None;
-        self.clipboard_busy = true;
-        self.work(
-            "正在准备剪贴板…",
-            move || {
-                let result = shell_clipboard::copy(queue, &m.account, &m.repo, &files, &paths);
-                Ok((paths, result))
-            },
-            move |s, (paths, result), cx| {
-                s.clipboard_busy = false;
-                if !s.c.mounts.iter().any(|m| m.key() == key) {
-                    return Ok(());
-                }
-                let shell = match result {
-                    Ok(shell) => {
-                        ensure!(shell.is_current(), "剪贴板已更改，请重新复制");
-                        s.note(if cut {
-                            "已剪切，在同一仓库粘贴可移动。粘贴到资源管理器只会下载副本"
-                        } else {
-                            "已复制，可粘贴到同一仓库或 Windows 文件资源管理器"
-                        });
-                        Some(shell)
+        #[cfg(target_os = "linux")]
+        {
+            ensure!(!m.public(), "公共池只读，请使用下载按钮");
+            self.clipboard = Some(Selection {
+                source: m.key(),
+                paths,
+                cut,
+            });
+            self.note(if cut {
+                "已剪切，可在同一仓库内粘贴"
+            } else {
+                "已复制，可在同一仓库内粘贴"
+            });
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            let files = self.files.clone();
+            let queue = self.queue.clone();
+            let key = m.key();
+            let public = m.public();
+            // Never fall back to the previous selection on a failed copy.
+            self.clipboard = None;
+            self.clipboard_busy = true;
+            self.work(
+                "正在准备剪贴板…",
+                move || {
+                    let result = shell_clipboard::copy(queue, &m.account, &m.repo, &files, &paths);
+                    Ok((paths, result))
+                },
+                move |s, (paths, result), cx| {
+                    s.clipboard_busy = false;
+                    if !s.c.mounts.iter().any(|m| m.key() == key) {
+                        return Ok(());
                     }
-                    Err(e) => {
-                        // Git permits names and path lengths that Explorer cannot represent.
-                        // Replace stale clipboard contents without exposing remote paths.
-                        ensure!(!public, "{e}");
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            "ModelScope Manager".into(),
-                        ));
-                        s.error(e.context("仅支持仓库内粘贴，无法粘贴到 Windows 文件资源管理器"));
-                        None
-                    }
-                };
-                s.clipboard = Some(Selection {
-                    source: key,
-                    paths,
-                    cut,
-                    shell,
-                    sequence: unsafe { GetClipboardSequenceNumber() },
-                });
-                Ok(())
-            },
-        );
-        Ok(())
+                    let shell = match result {
+                        Ok(shell) => {
+                            ensure!(shell.is_current(), "剪贴板已更改，请重新复制");
+                            s.note(if cut {
+                                "已剪切，在同一仓库粘贴可移动。粘贴到资源管理器只会下载副本"
+                            } else {
+                                "已复制，可粘贴到同一仓库或 Windows 文件资源管理器"
+                            });
+                            Some(shell)
+                        }
+                        Err(e) => {
+                            // Git permits names and path lengths that Explorer cannot represent.
+                            // Replace stale clipboard contents without exposing remote paths.
+                            ensure!(!public, "{e}");
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                "ModelScope Manager".into(),
+                            ));
+                            s.error(
+                                e.context("仅支持仓库内粘贴，无法粘贴到 Windows 文件资源管理器"),
+                            );
+                            None
+                        }
+                    };
+                    s.clipboard = Some(Selection {
+                        source: key,
+                        paths,
+                        cut,
+                        shell,
+                        sequence: unsafe { GetClipboardSequenceNumber() },
+                    });
+                    Ok(())
+                },
+            );
+            Ok(())
+        }
     }
 
     pub(super) fn paste_files(&mut self) -> Result<()> {

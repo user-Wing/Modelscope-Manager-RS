@@ -11,6 +11,20 @@ fn mapping_url(host: &str, name: &str) -> String {
     format!("{host}/{}/", integration::encode_dav_path(name))
 }
 
+fn plugin_for(id: &str) -> Option<Plugin> {
+    match id {
+        "dav-ffmpeg" => Some(Plugin::Ffmpeg),
+        #[cfg(windows)]
+        "dav-vs-player" => Some(Plugin::VsPlayer),
+        #[cfg(windows)]
+        "dav-rclone" => Some(Plugin::Rclone),
+        #[cfg(windows)]
+        "dav-winfsp" => Some(Plugin::WinFsp),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
 fn drive_letter(raw: &str) -> Result<char> {
     let value = raw.strip_suffix(':').unwrap_or(raw);
     ensure!(
@@ -124,6 +138,7 @@ impl Manager {
                     .child(spacer())
                     .child(self.btn("刷新仓库", "refresh-cw", "dav-refresh", false, cx)),
             );
+        #[cfg(windows)]
         let mut disk = panel()
             .child(
                 heading("hard-drive", "Windows 盘符")
@@ -148,6 +163,7 @@ impl Manager {
                     )
                     .child(self.btn("配置 WebClient", "shield", "dav-webclient", false, cx)),
             );
+        #[cfg(windows)]
         if !self.drives.is_empty() {
             let letters = self
                 .drives
@@ -163,6 +179,31 @@ impl Manager {
                     .child(self.btn("卸载盘符", "unplug", "dav-unmount", false, cx)),
             );
         }
+        #[cfg(not(windows))]
+        let disk = panel().child(
+            heading(
+                "folder-open",
+                if settings.english {
+                    "File manager"
+                } else {
+                    "系统文件管理器"
+                },
+            )
+            .child(txt(address.replacen("http:", "dav:", 1) + "/dav/", 13., p.muted).flex_1())
+            .when(active, |r| {
+                r.child(self.btn(
+                    if settings.english {
+                        "Open WebDAV"
+                    } else {
+                        "打开 WebDAV"
+                    },
+                    "external-link",
+                    "dav-open",
+                    false,
+                    cx,
+                ))
+            }),
+        );
         let mut maps = panel().child(
             heading("folder-tree", "虚拟映射")
                 .child(txt(self.c.mappings.len().to_string(), 12., p.muted))
@@ -321,7 +362,9 @@ impl Manager {
     pub(super) fn plugins_view(&self, cx: &mut Cx) -> Div {
         let p = self.pal(cx);
         let tools = self.app.join("embedded-tools");
+        #[cfg(windows)]
         let is_player = tools.join("vs-player/VS-Player.exe").is_file();
+        #[cfg(windows)]
         let is_winfsp = ["ProgramFiles(x86)", "ProgramFiles"]
             .iter()
             .filter_map(std::env::var_os)
@@ -330,7 +373,14 @@ impl Manager {
                     .join("WinFsp/bin/winfsp-x64.dll")
                     .is_file()
             });
+        #[cfg(windows)]
+        let ffmpeg = tools.join("ffmpeg/ffmpeg.exe").is_file();
+        #[cfg(not(windows))]
+        let local = integration::find_ffmpeg(&tools).map(|path| path.display().to_string());
+        #[cfg(not(windows))]
+        let ffmpeg = local.is_some();
         let rows = [
+            #[cfg(windows)]
             (
                 "VS-Player",
                 if self.c.settings.english {
@@ -344,15 +394,23 @@ impl Manager {
             ),
             (
                 "FFmpeg",
+                #[cfg(windows)]
                 if self.c.settings.english {
                     "Latest dated build · Playback and AVIF"
                 } else {
                     "按日期选择最新包，用于播放和 AVIF 转换"
                 },
+                #[cfg(not(windows))]
+                local.as_deref().unwrap_or(if self.c.settings.english {
+                    "AVIF preview and conversion · No local FFmpeg found"
+                } else {
+                    "用于 AVIF 预览和转换，未检测到本机 FFmpeg"
+                }),
                 "film",
                 "dav-ffmpeg",
-                tools.join("ffmpeg/ffmpeg.exe").is_file(),
+                ffmpeg,
             ),
+            #[cfg(windows)]
             (
                 "rclone",
                 "将 WebDAV 挂载为本地磁盘",
@@ -360,6 +418,7 @@ impl Manager {
                 "dav-rclone",
                 tools.join("rclone/rclone.exe").is_file(),
             ),
+            #[cfg(windows)]
             (
                 "WinFsp",
                 "rclone 使用的 Windows 文件系统组件",
@@ -371,9 +430,16 @@ impl Manager {
         col()
             .gap_3()
             .child(txt(
+                #[cfg(windows)]
                 i18n::tr(
                     "按需下载，安装前校验文件大小及 SHA-256。WinFsp 由系统安装程序管理。".into(),
                 ),
+                #[cfg(not(windows))]
+                if self.c.settings.english {
+                    "Local FFmpeg is used when available. Choose your own media player under General."
+                } else {
+                    "优先使用本机 FFmpeg。播放程序可在「常规」中添加。"
+                },
                 12.,
                 p.muted,
             ))
@@ -406,14 +472,14 @@ impl Manager {
                                         .child(
                                             txt(name, 14., p.fg).font_weight(FontWeight::SEMIBOLD),
                                         )
-                                        .child(txt(desc, 12., p.muted).truncate()),
+                                        .child(txt(i18n::tr(desc.into()), 12., p.muted).truncate()),
                                 )
                                 .child(txt(
-                                    if installed { "已安装" } else { "未安装" },
+                                    i18n::tr(if installed { "已安装" } else { "未安装" }.into()),
                                     12.,
                                     if installed { p.green } else { p.muted },
                                 ))
-                                .child(self.btn(
+                                .when(cfg!(windows) || !installed, |r| r.child(self.btn(
                                     if installed {
                                         "重新安装"
                                     } else {
@@ -423,7 +489,7 @@ impl Manager {
                                     id,
                                     false,
                                     cx,
-                                ))
+                                )))
                         },
                     )),
             )
@@ -481,11 +547,16 @@ impl Manager {
                         .context("找不到仓库账户")?
                         .clone()
                 };
+                let data = self.data.clone();
+                let mount = m.clone();
                 Ok(DavSource {
                     client,
                     repo: m.repo.clone(),
                     public: m.public(),
                     root: m.root.clone(),
+                    snapshot: Some(Arc::new(move |revision| {
+                        gateway_snapshot(&data, &mount, revision)
+                    })),
                 })
             })
             .collect()
@@ -561,7 +632,13 @@ impl Manager {
             "gateway" if !self.c.dav_password.is_empty() => self.start_gateway()?,
             "gateway" | "dav-config" => {
                 ensure!(self.drives.is_empty(), "调整连接设置前请先卸载盘符");
-                self.ask(id,"WebDAV 连接设置","密码由 Windows 加密保存。端口被占用时会自动尝试相邻端口。",
+                self.ask(id,"WebDAV 连接设置",if cfg!(windows) {
+                    "密码由 Windows 加密保存。端口被占用时会自动尝试相邻端口。"
+                } else if self.c.settings.english {
+                    "A nearby port is used if the selected port is busy."
+                } else {
+                    "端口被占用时会自动尝试相邻端口。"
+                },
                     vec![("用户名",self.c.settings.dav_user.clone()),("端口",self.c.settings.dav_port.to_string()),
                         (if self.c.dav_password.is_empty() {"密码"} else {"新密码（留空保留）"},String::new())],false,w,cx)
             }
@@ -622,6 +699,12 @@ impl Manager {
                         vec![("映射内路径",name),("源路径",source)],false,w,cx);
                 }
             }
+            #[cfg(not(windows))]
+            "dav-open" => {
+                let gateway = self.gateway.as_ref().context("请先启动网关")?;
+                cx.open_url(&format!("dav://127.0.0.1:{}/dav/", gateway.port()));
+            }
+            #[cfg(windows)]
             "dav-drive" | "dav-rclone-drive" => {
                 ensure!(self.gateway.is_some(),"请先启动网关");
                 ensure!(!self.c.settings.dav_lan,"Windows 直挂仅支持本机监听");
@@ -631,25 +714,37 @@ impl Manager {
                     if rclone {"需要 rclone 和 WinFsp。请以普通用户身份运行软件。"} else {"使用 Windows WebClient。单个文件受系统约 4 GiB 限制。"},
                     vec![("盘符","M".into()),("挂载路径（/dav/ 表示全部）",path)],false,w,cx);
             }
+            #[cfg(windows)]
             "dav-unmount" => self.ask(id,"卸载盘符","请确认没有文件正在写入。",vec![("盘符",self.drives.last().context("没有挂载的盘符")?.0.to_string())],true,w,cx),
+            #[cfg(windows)]
             "dav-webclient" => self.ask(id,"配置系统 WebClient",
                 "将允许系统 WebClient 通过 HTTP 使用 Basic 身份验证，增大文件与目录限制并重启服务。此更改影响所有 WebDAV 连接，需要管理员授权。",
                 vec![],true,w,cx),
-            "dav-vs-player" | "dav-ffmpeg" | "dav-rclone" | "dav-winfsp" => {
+            id if let Some(plugin) = plugin_for(id) => {
                 let en=self.c.settings.english;
-                let (name,info)=match id {
-                    "dav-vs-player"=>("VS-Player",if en {
+                let (name,info)=match plugin {
+                    #[cfg(windows)]
+                    Plugin::VsPlayer=>("VS-Player",if en {
                         "Install VS-GUI/VS-Player.exe as the external player. It requires shared FFmpeg. Existing settings will be kept."
                     } else {
                         "下载 VS-GUI/VS-Player.exe 单文件版并设为外部播放器。需要 FFmpeg 共享库，保留已有播放器与设置。"
                     }),
-                    "dav-ffmpeg"=>("FFmpeg",if en {
+                    #[cfg(windows)]
+                    Plugin::Ffmpeg=>("FFmpeg",if en {
                         "Install the latest dated archive from ffmpeg/. The previous installation will be kept in a backup folder."
                     } else {
                         "从 ffmpeg 目录按文件名日期选择最新压缩包。原版本会备份在插件目录中。"
                     }),
-                    "dav-rclone"=>("rclone",if en {"About 19 MiB. Replaces the rclone directory."} else {"下载约 19 MiB。重新安装会替换 rclone 目录。"}),
-                    _=>("WinFsp",if en {"About 2 MiB. Opens the Windows installer, which may require administrator rights."} else {"下载约 2 MiB。将启动系统 MSI 安装向导，可能需要管理员授权。"})
+                    #[cfg(not(windows))]
+                    Plugin::Ffmpeg=>("FFmpeg",if en {
+                        "Download the latest Linux x86-64 build if no local FFmpeg is found. The size and SHA-256 will be checked before installation."
+                    } else {
+                        "本机未找到 FFmpeg 时，下载最新 Linux x86-64 版本，安装前校验大小及 SHA-256。"
+                    }),
+                    #[cfg(windows)]
+                    Plugin::Rclone=>("rclone",if en {"About 19 MiB. Replaces the rclone directory."} else {"下载约 19 MiB。重新安装会替换 rclone 目录。"}),
+                    #[cfg(windows)]
+                    Plugin::WinFsp=>("WinFsp",if en {"About 2 MiB. Opens the Windows installer, which may require administrator rights."} else {"下载约 2 MiB。将启动系统 MSI 安装向导，可能需要管理员授权。"})
                 };
                 let title=if en {format!("Install {name}")} else {format!("安装 {name}")};
                 self.ask(id,&title,&format!("{info}\nARXChem/Software-List"),vec![],false,w,cx)
@@ -706,6 +801,7 @@ impl Manager {
                     self.note("网关设置已保存")
                 }
             }
+            #[cfg(windows)]
             "dav-drive" | "dav-rclone-drive" => {
                 let config = self.dav_config()?;
                 let letter = drive_letter(&values[0])?;
@@ -733,6 +829,7 @@ impl Manager {
                     },
                 );
             }
+            #[cfg(windows)]
             "dav-unmount" => {
                 let letter = drive_letter(&values[0])?;
                 let index = self
@@ -753,6 +850,7 @@ impl Manager {
                     },
                 );
             }
+            #[cfg(windows)]
             "dav-webclient" => self.work(
                 "正在等待系统授权…",
                 integration::prepare_webclient,
@@ -761,18 +859,13 @@ impl Manager {
                     Ok(())
                 },
             ),
-            "dav-vs-player" | "dav-ffmpeg" | "dav-rclone" | "dav-winfsp" => {
-                let plugin = match id {
-                    "dav-vs-player" => Plugin::VsPlayer,
-                    "dav-ffmpeg" => Plugin::Ffmpeg,
-                    "dav-rclone" => Plugin::Rclone,
-                    _ => Plugin::WinFsp,
-                };
+            id if let Some(plugin) = plugin_for(id) => {
                 let app = self.app.clone();
                 self.work(
                     "正在下载并校验插件…",
                     move || integration::install_plugin(&app, plugin),
                     move |s, path, _| {
+                        #[cfg(windows)]
                         if plugin == Plugin::VsPlayer {
                             s.c.settings.select_player(path.clone());
                             s.c.save(&s.data)?;
@@ -911,6 +1004,39 @@ pub(super) fn import_legacy_dav(c: &mut Config, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Config, Mount, Result, drive_letter, import_legacy_dav, source_path};
+
+    #[cfg(debug_assertions)]
+    #[gpui_kit::test]
+    fn platform_plugin_and_drive_buttons(cx: &mut gpui_kit::TestAppContext) {
+        use crate::ui_tests::{click, with_explorer};
+        with_explorer(cx, |ui, manager| {
+            click(ui, "page-6");
+            for id in ["dav-webclient", "dav-drive", "dav-rclone-drive"] {
+                assert_eq!(ui.debug_bounds(id).is_some(), cfg!(windows), "{id}");
+            }
+            click(ui, "page-0");
+            click(ui, "settings-tab-4");
+            for id in ["dav-vs-player", "dav-rclone", "dav-winfsp"] {
+                assert_eq!(ui.debug_bounds(id).is_some(), cfg!(windows), "{id}");
+                assert_eq!(super::plugin_for(id).is_some(), cfg!(windows));
+            }
+            let local = ui.update(|_, cx| {
+                let tools = manager.read(cx).app.join("embedded-tools");
+                manager_integrations::find_ffmpeg(&tools).is_some()
+            });
+            assert_eq!(
+                ui.debug_bounds("dav-ffmpeg").is_some(),
+                cfg!(windows) || !local
+            );
+            if cfg!(windows) || !local {
+                click(ui, "dav-ffmpeg");
+                ui.update(|_, cx| {
+                    assert_eq!(manager.read(cx).form.as_ref().unwrap().action, "dav-ffmpeg")
+                });
+                click(ui, "cancel");
+            }
+        });
+    }
 
     #[test]
     fn legacy_dav_preserves_paths_without_enabling_deletes() -> Result<()> {

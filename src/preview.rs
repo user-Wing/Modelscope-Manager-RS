@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Cursor, Read},
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -152,18 +151,25 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(img)
 }
 
-// Decode AVIF only through the local, optional FFmpeg plugin. No URLs or credentials.
+// FFmpeg only sees local files. No URLs or credentials.
 fn decode_avif(data: &Path, bytes: &[u8], edge: u32) -> Result<DynamicImage> {
-    let ffmpeg = data
+    let tools = data
         .parent()
         .context("数据目录无效")?
-        .join("embedded-tools/ffmpeg/ffmpeg.exe");
-    ensure!(ffmpeg.is_file(), "预览 AVIF 请先安装 FFmpeg 插件");
+        .join("embedded-tools");
+    let ffmpeg =
+        manager_integrations::find_ffmpeg(&tools).context("预览 AVIF 请先安装 FFmpeg 插件")?;
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("image.avif");
     let dest = dir.path().join("frame.png");
     fs::write(&source, bytes)?;
-    let output = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd
         .args([
             "-nostdin",
             "-v",
@@ -186,7 +192,6 @@ fn decode_avif(data: &Path, bytes: &[u8], edge: u32) -> Result<DynamicImage> {
             &format!("scale={edge}:{edge}:force_original_aspect_ratio=decrease"),
         ])
         .arg(&dest)
-        .creation_flags(0x08000000)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;

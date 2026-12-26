@@ -3,14 +3,36 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use modelscope_client::{Client, FileEntry, Repo};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::ptr::{null, null_mut};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
+pub fn data_dir(app: &Path) -> PathBuf {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let _ = app;
+        manager_transfers::linux_data_dir()
+    }
+    #[cfg(any(windows, test))]
+    app.join("data")
+}
+
+pub fn aria_path(app: &Path) -> PathBuf {
+    app.join("embedded-tools/aria2-next")
+        .join(if cfg!(windows) {
+            "aria2-next.exe"
+        } else {
+            "aria2-next"
+        })
+}
+
+#[cfg(windows)]
 fn crypt(b: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let src = CRYPT_INTEGER_BLOB {
         cbData: b.len().try_into()?,
@@ -48,18 +70,41 @@ fn crypt(b: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     }
 }
 pub fn seal(s: &str) -> Result<String> {
-    Ok(format!("u:{}", STANDARD.encode(crypt(s.as_bytes(), true)?)))
+    #[cfg(windows)]
+    let result = format!("u:{}", STANDARD.encode(crypt(s.as_bytes(), true)?));
+    #[cfg(target_os = "linux")]
+    let result = format!(
+        "linux1:{}",
+        STANDARD.encode(manager_transfers::linux_secret(
+            s.as_bytes(),
+            false,
+            b"account"
+        )?)
+    );
+    Ok(result)
 }
 pub fn open_secret(s: &str) -> Result<String> {
     if s.is_empty() {
         return Ok(String::new());
     }
-    let b = STANDARD.decode(
-        s.strip_prefix("u:")
-            .or_else(|| s.strip_prefix("m:"))
-            .unwrap_or(s),
-    )?;
-    String::from_utf8(crypt(&b, false)?).context("无法读取当前设备凭据")
+    #[cfg(target_os = "linux")]
+    {
+        let b = STANDARD.decode(
+            s.strip_prefix("linux1:")
+                .context("请在 Linux 上重新保存凭据")?,
+        )?;
+        String::from_utf8(manager_transfers::linux_secret(&b, true, b"account")?)
+            .context("无法读取当前设备凭据")
+    }
+    #[cfg(windows)]
+    {
+        let b = STANDARD.decode(
+            s.strip_prefix("u:")
+                .or_else(|| s.strip_prefix("m:"))
+                .unwrap_or(s),
+        )?;
+        String::from_utf8(crypt(&b, false)?).context("无法读取当前设备凭据")
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -234,11 +279,12 @@ impl ExternalPlayer {
 
     fn matches(&self, path: &Path) -> bool {
         self.path == path
-            || self
-                .path
-                .to_string_lossy()
-                .replace('/', "\\")
-                .eq_ignore_ascii_case(&path.to_string_lossy().replace('/', "\\"))
+            || cfg!(windows)
+                && self
+                    .path
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .eq_ignore_ascii_case(&path.to_string_lossy().replace('/', "\\"))
     }
 }
 
@@ -320,11 +366,19 @@ impl Config {
         let s = &mut c.settings;
         s.normalize_players();
         if s.download.as_os_str().is_empty() {
-            s.download =
-                PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Downloads")
+            s.download = PathBuf::from(
+                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .unwrap_or_default(),
+            )
+            .join("Downloads")
         }
         if s.font.is_empty() {
-            s.font = "Microsoft YaHei UI".into()
+            s.font = if cfg!(windows) {
+                "Microsoft YaHei UI"
+            } else {
+                "Noto Sans CJK SC"
+            }
+            .into()
         }
         if s.size == 0 {
             s.size = 14
@@ -865,6 +919,27 @@ pub fn cached_revision(data: &Path, m: &Mount, revision: &str) -> Result<Option<
         "SELECT h.count,h.missing FROM file_heads h JOIN files f ON f.mount=h.mount WHERE h.mount=?1 AND h.revision=?2",
         params![m.key(),revision], |row| Ok((row.get(0)?,row.get(1)?))
     ).optional()?)
+}
+
+/// A gateway cache miss must not create a database or delay a live listing.
+pub fn gateway_snapshot(data: &Path, m: &Mount, revision: &str) -> Option<Vec<FileEntry>> {
+    let db = Connection::open_with_flags(
+        data.join("index.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    db.busy_timeout(std::time::Duration::from_millis(250))
+        .ok()?;
+    // Read the head and blob together so a concurrent refresh cannot mix commits.
+    db.query_row(
+        "SELECT h.count,f.items FROM file_heads h JOIN files f ON f.mount=h.mount WHERE h.mount=?1 AND h.revision=?2",
+        params![m.key(), revision],
+        |row| {
+            let count: usize = row.get(0)?;
+            let entries = serde_json::from_slice::<Vec<FileEntry>>(row.get_ref(1)?.as_blob()?).ok();
+            Ok(entries.filter(|files| files.len() == count))
+        },
+    ).ok().flatten()
 }
 
 pub fn store_index(

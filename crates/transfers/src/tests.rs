@@ -6,7 +6,12 @@ use tiny_http::{Response, Server};
 
 fn queue(root: &Path) -> Result<Queue> {
     let exe = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../embedded-tools/aria2-next/aria2-next.exe");
+        .join("../../embedded-tools/aria2-next")
+        .join(if cfg!(windows) {
+            "aria2-next.exe"
+        } else {
+            "aria2-next"
+        });
     Queue::open(root, exe, |_| Ok(Client::public()))
 }
 
@@ -118,7 +123,6 @@ fn image_cache_and_address() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
 fn encrypted_http_imports() -> Result<()> {
     assert!(Job::import_url("", "model", "u/r", "a", "file:///tmp/foo").is_err());
@@ -141,7 +145,6 @@ fn encrypted_http_imports() -> Result<()> {
 }
 
 #[test]
-#[cfg(windows)]
 fn aria_local_rpc() -> Result<()> {
     let dir = tempdir()?;
     let q = queue(dir.path())?;
@@ -220,7 +223,6 @@ fn legacy_import_is_paused_and_idempotent() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
 fn real_aria_pause_resume_and_sha_mismatch() -> Result<()> {
     let root = tempdir()?;
@@ -265,7 +267,6 @@ fn real_aria_pause_resume_and_sha_mismatch() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
 #[ignore = "手动联网验证公开模型，测试不会访问账户或写入云端"]
 fn public_model_download() -> Result<()> {
@@ -296,7 +297,6 @@ fn public_model_download() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
 fn aria_does_not_forward_account_headers_across_origins() -> Result<()> {
     use std::sync::mpsc;

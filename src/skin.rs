@@ -2,7 +2,6 @@ use crate::data::{ini, validate_path};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -222,9 +221,15 @@ pub fn import_folder(data: &Path, dir: &Path) -> Result<String> {
     Ok(folder)
 }
 pub fn seven(app: &Path) -> Command {
-    let mut c = Command::new(app.join("embedded-tools/7zip-zstd/7z.exe"));
-    c.creation_flags(0x08000000);
-    c
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new(app.join("embedded-tools/7zip-zstd/7z.exe"));
+        c.creation_flags(0x08000000);
+        c
+    }
+    #[cfg(target_os = "linux")]
+    Command::new(app.join("embedded-tools/7zip/7zz"))
 }
 pub fn extract(app: &Path, p: &Path) -> Result<String> {
     let t = tempfile::tempdir()?;
@@ -261,5 +266,5 @@ pub fn extract(app: &Path, p: &Path) -> Result<String> {
             .success(),
         "解压失败"
     );
-    import_folder(&app.join("data"), t.path())
+    import_folder(&crate::data::data_dir(app), t.path())
 }

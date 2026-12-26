@@ -52,9 +52,9 @@ pub(super) fn protect_url(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>> {
     }
 }
 
-#[cfg(not(windows))]
-pub(super) fn protect_url(_: &[u8], _: bool) -> Result<Vec<u8>> {
-    bail!("链接导入需要 Windows DPAPI")
+#[cfg(target_os = "linux")]
+pub(super) fn protect_url(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>> {
+    super::linux_secret(bytes, decrypt, b"import-url")
 }
 
 fn verify(q: &Queue, job: &Job, path: &Path) -> Result<bool> {

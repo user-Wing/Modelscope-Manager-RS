@@ -64,12 +64,14 @@ pub(super) fn linked(meta: &fs::Metadata) -> bool {
 fn local_target(root: &Path, relative: &str) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     for component in relative.split('/') {
+        #[cfg(windows)]
         let stem = component
             .split('.')
             .next()
             .unwrap()
             .trim_end()
             .to_ascii_uppercase();
+        #[cfg(windows)]
         let reserved = matches!(
             stem.as_str(),
             "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
@@ -82,6 +84,7 @@ fn local_target(root: &Path, relative: &str) -> Result<PathBuf> {
                         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³',
                     ])
             });
+        #[cfg(windows)]
         ensure!(
             !reserved
                 && !component.is_empty()
@@ -89,6 +92,13 @@ fn local_target(root: &Path, relative: &str) -> Result<PathBuf> {
                 && !component.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
                 && !component.chars().any(char::is_control),
             "无效的 Windows 文件名 {component}"
+        );
+        #[cfg(not(windows))]
+        ensure!(
+            !matches!(component, "" | "." | "..")
+                && !component.contains('\\')
+                && !component.chars().any(char::is_control),
+            "无效的文件名 {component}"
         );
         path.push(component);
         match path.symlink_metadata() {
@@ -129,10 +139,11 @@ impl Queue {
                 continue;
             };
             let target = local_target(destination, &relative)?;
-            ensure!(
-                targets.insert(target.to_string_lossy().to_lowercase()),
-                "多个远端文件对应同一本地路径"
-            );
+            #[cfg(windows)]
+            let key = target.to_string_lossy().to_lowercase();
+            #[cfg(not(windows))]
+            let key = target.clone();
+            ensure!(targets.insert(key), "多个远端文件对应同一本地路径");
             let mut job = Job::download(
                 account,
                 &repo.kind,
@@ -246,13 +257,17 @@ impl Queue {
             let relative = path
                 .strip_prefix(&root)?
                 .to_str()
-                .context("无法编码文件名")?
-                .replace('\\', "/");
+                .context("无法编码文件名")?;
+            // A literal backslash in a Unix name cannot be represented by the repository.
+            #[cfg(unix)]
+            ensure!(!relative.contains('\\'), "无效的仓库相对路径");
+            #[cfg(windows)]
+            let relative = &relative.replace('\\', "/");
             let mut job = Job::upload(
                 account,
                 repo_type,
                 repo_id,
-                &join_remote(&remote, &relative),
+                &join_remote(&remote, relative),
                 path,
             );
             if backup.is_some() {
@@ -288,18 +303,13 @@ impl Queue {
         {
             name.set_extension("avif");
             path.set_extension("avif");
-            let exe = self
+            let tools = self
                 .0
                 .exe
                 .parent()
                 .and_then(Path::parent)
-                .context("缺少工具目录")?
-                .join("ffmpeg/ffmpeg.exe");
-            let ffmpeg = if exe.is_file() {
-                exe
-            } else {
-                "ffmpeg.exe".into()
-            };
+                .context("缺少工具目录")?;
+            let ffmpeg = manager_integrations::find_ffmpeg(tools).context("无法启动 FFmpeg")?;
             options.convert(&ffmpeg, source, &path)?;
         } else if source.parent() == Some(cache.as_path()) {
             path = source.to_owned();
@@ -333,6 +343,30 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_allow_local_names_but_not_traversal_or_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("link"))?;
+        for name in [
+            "../x",
+            "x/../a",
+            "x/./a",
+            "/etc/passwd",
+            "a//b",
+            "dir\\file",
+            "link/file",
+            "a\0b",
+        ] {
+            assert!(local_target(dir.path(), name).is_err(), "{name}");
+        }
+        for name in ["AUX", "x/COM1", "x/a:b", "a.", "图片 1.png"] {
+            assert_eq!(local_target(dir.path(), name)?, dir.path().join(name));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn reject_unsafe_windows_paths() {
         let dir = tempfile::tempdir().unwrap();

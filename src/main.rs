@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod actions;
 mod address;
 mod data;
@@ -13,14 +13,21 @@ mod index;
 mod preview;
 mod search;
 mod settings;
+#[cfg(windows)]
 mod shell_clipboard;
 mod skin;
+#[cfg_attr(target_os = "linux", path = "system_linux.rs")]
 mod system;
 mod transfer_view;
 mod tray;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(windows)]
 mod update;
+#[cfg(windows)]
+const PLATFORM: &str = "Windows x64";
+#[cfg(target_os = "linux")]
+const PLATFORM: &str = "Linux x86_64";
 mod view;
 use anyhow::{Context as _, Result, bail, ensure};
 use data::*;
@@ -126,6 +133,7 @@ struct Manager {
     indexing: bool,
     down: u64,
     up: u64,
+    #[cfg(windows)]
     updating: Option<PathBuf>,
     gpu: Option<(u64, u64)>,
     rss: u64,
@@ -150,7 +158,7 @@ impl Manager {
     fn new(app: PathBuf, c: Config, queue: Queue, w: &mut Window, cx: &mut Cx) -> Self {
         i18n::set_english(c.settings.english);
         w.set_window_title("ModelScope Manager");
-        let data = app.join("data");
+        let data = data_dir(&app);
         let skin = Skin::load(&data, &c.skin);
         let (tx, rx) = mpsc::channel();
         let address = cx.new(|cx| InputState::new(w, cx));
@@ -264,6 +272,7 @@ impl Manager {
             indexing: false,
             down: 0,
             up: 0,
+            #[cfg(windows)]
             updating: None,
             gpu: None,
             rss: 0,
@@ -287,7 +296,7 @@ impl Manager {
         if s.c.settings.dav_auto {
             s.dispatch("gateway", w, cx)
         }
-        if s.c.settings.auto_update {
+        if cfg!(windows) && s.c.settings.auto_update {
             s.dispatch("update", w, cx)
         }
         s
@@ -410,11 +419,35 @@ impl Manager {
             self.index_all()
         }
         self.resources();
+        #[cfg(windows)]
         if self.page == 0 && self.settings_tab == 5 && t % 2 == 0 {
             self.gpu = system::gpu_bytes()
         }
         cx.notify();
     }
+    #[cfg(target_os = "linux")]
+    fn resources(&mut self) {
+        if let Some((rss, micros)) = system::usage() {
+            self.rss = rss;
+            if self.cpu_time > 0 {
+                self.cpu = micros.saturating_sub(self.cpu_time) as f64
+                    / 10_000.
+                    / self.prev_time.elapsed().as_secs_f64()
+                    / std::thread::available_parallelism().map_or(1, usize::from) as f64;
+            }
+            self.cpu_time = micros;
+            self.prev_time = Instant::now();
+            if self.c.settings.auto_trim
+                && self.rss > self.c.settings.threshold.max(128).saturating_mul(1048576)
+                && self.pending == 0
+                && self.down + self.up == 0
+                && self.last_tick % 60 == 0
+            {
+                system::trim();
+            }
+        }
+    }
+    #[cfg(windows)]
     fn resources(&mut self) {
         use windows_sys::Win32::{
             Foundation::FILETIME,
@@ -740,16 +773,12 @@ fn run() -> Result<()> {
     if args.first().is_some_and(|a| a == "upload") {
         return images::cli(&app, args[1..].to_vec());
     }
-    let data = app.join("data");
+    let data = data_dir(&app);
     let c = Config::load(&data)?;
-    let queue = Queue::open(
-        &data,
-        app.join("embedded-tools/aria2-next/aria2-next.exe"),
-        {
-            let data = data.clone();
-            move |id| Config::load(&data)?.client(id)
-        },
-    )?;
+    let queue = Queue::open(&data, aria_path(&app), {
+        let data = data.clone();
+        move |id| Config::load(&data)?.client(id)
+    })?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
@@ -786,6 +815,16 @@ fn run() -> Result<()> {
     Ok(())
 }
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("VK_ICD_FILENAMES").is_none()
+        && std::env::var_os("VK_DRIVER_FILES").is_none()
+        && fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|v| v.trim().ends_with("-Microsoft"))
+    {
+        // Legacy WSL1 advertises Vulkan but cannot present its frames to X11.
+        // Select wgpu's GL backend before any worker threads or libraries start.
+        unsafe { std::env::set_var("VK_ICD_FILENAMES", "/dev/null") };
+    }
     if let Err(e) = run() {
         eprintln!("{e:#}");
         if std::env::args().len() == 1 {

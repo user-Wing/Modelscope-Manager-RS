@@ -1,13 +1,15 @@
-use crate::tools::{RemoteFile, hidden};
+use crate::tools::{RemoteFile, SEVEN, hidden};
 use anyhow::{Context, Result, bail, ensure};
 use modelscope_client::{Client, FileEntry, Repo};
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::{
     collections::BTreeMap,
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::io::AsRawHandle,
     path::Path,
     process::Stdio,
 };
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::HANDLE,
     System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE},
@@ -171,6 +173,7 @@ pub fn archive_entries(
     let mut temp = tempfile::Builder::new()
         .suffix(&format!(".{ext}"))
         .tempfile()?;
+    #[cfg(windows)]
     if tail_start > head_len {
         // NTFS otherwise reserves the entire file even when only the index is written.
         let mut bytes = 0;
@@ -194,7 +197,7 @@ pub fn archive_entries(
         temp.write_all(&read_range(&file, tail_start, size - tail_start)?)?;
     }
     let temp = temp.into_temp_path();
-    let result = hidden(&app_dir.join("embedded-tools/7zip-zstd/7z.exe"))
+    let result = hidden(&app_dir.join("embedded-tools").join(SEVEN))
         .args(["l", "-slt", "-ba", "-sccUTF-8"])
         .arg(&temp)
         .stdout(Stdio::piped())

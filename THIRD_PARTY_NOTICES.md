@@ -19,6 +19,8 @@ ModelScope Manager 本身采用 [GPL-3.0-only](LICENSE)。以下组件由各自�
 
 `modelscope-client` 是独立 Rust 实现，参照官方 [ModelScope Hub SDK](https://github.com/modelscope/modelscope_hub/tree/v0.7.3) 的接口行为。程序无需 Python SDK。
 
+Linux 压缩包另外提供 `licenses/LINUX-DEPENDENCIES.txt` 和 `licenses/LINUX-LICENSES.txt`，列出 Linux 构建使用的依赖和额外许可。Linux 托盘使用 [ksni](https://crates.io/crates/ksni/0.3.9)，凭据保护使用 [ring](https://crates.io/crates/ring/0.17.14)。
+
 ## 独立运行的随附程序
 
 ### aria2-next 3.1.5
@@ -26,9 +28,13 @@ ModelScope Manager 本身采用 [GPL-3.0-only](LICENSE)。以下组件由各自�
 Copyright © 2006, 2019 Tatsuhiro Tsujikawa  
 Copyright © 2026 aria2-next contributors
 
-Windows x86_64 版本按 GPL-2.0-or-later 发布。随附 [COPYING](embedded-tools/aria2-next/COPYING)、[来源和校验信息](embedded-tools/aria2-next/README.md)。[对应版本源码和构建说明](https://github.com/AnInsomniacy/aria2-next/tree/v3.1.5) 及 [源码归档](https://github.com/AnInsomniacy/aria2-next/archive/refs/tags/v3.1.5.tar.gz) 可从上游取得。
+[Windows x86_64](https://github.com/AnInsomniacy/aria2-next/releases/download/v3.1.5/aria2-next-3.1.5-windows-x86_64.exe) 与 [Linux x86_64](https://github.com/AnInsomniacy/aria2-next/releases/download/v3.1.5/aria2-next-3.1.5-linux-x86_64) 版本按 GPL-2.0-or-later 发布。随附 [COPYING](embedded-tools/aria2-next/COPYING)，校验信息见[上游摘要](https://github.com/AnInsomniacy/aria2-next/releases/download/v3.1.5/aria2-next-3.1.5-checksums.sha256)。[对应版本源码和构建说明](https://github.com/AnInsomniacy/aria2-next/tree/v3.1.5) 及 [源码归档](https://github.com/AnInsomniacy/aria2-next/archive/refs/tags/v3.1.5.tar.gz) 可从上游取得。
 
-### 7-Zip Zstandard 26.02 ZS v1.5.7 R1
+### 7-Zip 26.06（Linux）
+
+Linux 版内置 [7zz](https://github.com/ip7z/7zip/releases/tag/26.06)，Copyright © 1999–2026 Igor Pavlov。主体使用 LGPL，部分代码含 unRAR 限制及 BSD 条款。许可与历史记录见包内 `embedded-tools/7zip/`。[对应源码](https://github.com/ip7z/7zip/tree/26.06)。
+
+### 7-Zip Zstandard 26.02 ZS v1.5.7 R1（Windows）
 
 Copyright © 1999–2026 Igor Pavlov, 2016– Tino Reichardt, 2022– Sergey G. Brester
 
@@ -39,3 +45,37 @@ Copyright © 1999–2026 Igor Pavlov, 2016– Tino Reichardt, 2022– Sergey G. 
 ## 外部工具
 
 Git for Windows、FFmpeg、VS-Player、rclone、WinFsp 及其他外部播放器由用户另行安装或按需获取，不随基础包再分发。单文件版 VS-Player 和 FFmpeg 来自 [ARXChem/Software-List](https://modelscope.cn/datasets/ARXChem/Software-List) 中的 `VS-GUI/` 和 `ffmpeg/` 目录。其可执行文件与插件分别受所在项目及具体构建的许可条款约束。
+
+Linux 可选 FFmpeg 主线来自 [FFmpeg 官网列出的 BtbN 构建](https://ffmpeg.org/download.html#build-linux)，使用 [linux64-gpl 构建配方](https://github.com/FFmpeg-Builds/FFmpeg-Builds) 及 [FFmpeg 源码](https://github.com/FFmpeg/FFmpeg)，按 GPL-3.0-or-later 分发。
+
+## fs2 0.4.3
+
+[fs2](https://crates.io/crates/fs2/0.4.3) 使用 MIT 或 Apache-2.0 许可。
+
+```text
+Copyright (c) 2015 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```

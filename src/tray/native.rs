@@ -1,5 +1,5 @@
-//! The subclass only handles shell notifications. GPUI receives the user's choice
-//! on the next tick, outside the nested Win32 menu loop.
+//! Capture the taskbar position in the shell callback. GPUI opens and updates
+//! the flyout outside that callback on its next tick.
 use super::{Command, Menu};
 use anyhow::{Result, bail, ensure};
 use gpui_kit::Window;
@@ -8,7 +8,8 @@ use std::{cell::Cell, ptr};
 use windows_sys::{
     Win32::{
         Foundation::*,
-        UI::{Shell::*, WindowsAndMessaging::*},
+        Graphics::{Dwm::*, Gdi::*},
+        UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -61,6 +62,127 @@ fn add(hwnd: HWND) -> bool {
             icon.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
         }
         !icon.hIcon.is_null() && Shell_NotifyIconW(NIM_ADD, &icon) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Anchor {
+    point: POINT,
+    work: RECT,
+    overflow: Option<RECT>,
+    dpi: u32,
+}
+
+impl Anchor {
+    fn current() -> Option<Self> {
+        unsafe {
+            let mut point = POINT::default();
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorPos(&mut point) == 0 {
+                // The shell message still has a screen position if this
+                // desktop no longer owns the pointer (e.g. session change).
+                let pos = GetMessagePos();
+                point.x = pos as i16 as i32;
+                point.y = (pos >> 16) as i16 as i32;
+            }
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+            let (mut dpi, mut y) = (96, 96);
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+
+            // Position above the entire hidden-icons popup, not the selected
+            // icon inside it. Explorer may dismiss that popup before our tick.
+            let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            let mut name = [0; 96];
+            let len = GetClassNameW(root, name.as_mut_ptr(), name.len() as i32);
+            let mut rect = RECT::default();
+            let overflow = (matches!(
+                String::from_utf16_lossy(&name[..len as usize]).as_str(),
+                "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+            ) && GetWindowRect(root, &mut rect) != 0)
+                .then_some(rect);
+            Some(Self {
+                point,
+                work: info.rcWork,
+                dpi,
+                overflow,
+            })
+        }
+    }
+
+    fn placement(self, width: i32, height: i32) -> (i32, i32, i32, i32) {
+        let scale = |size| (size * self.dpi as i32 + 48) / 96;
+        let (w, h, gap) = (scale(width), scale(height), scale(10));
+        let (work, pt) = (self.work, self.point);
+        let left = work.left + gap;
+        let top = work.top + gap;
+        let right = (work.right - gap - w).max(left);
+        let bottom = (work.bottom - gap - h).max(top);
+        let mut x = pt.x - w / 2;
+        let mut y = if pt.y <= work.top { top } else { bottom };
+        if let Some(rect) = self.overflow {
+            let above = rect.top - gap - h;
+            let below = rect.bottom + gap;
+            if above >= top {
+                y = above;
+            } else if below <= bottom {
+                y = below;
+            } else {
+                x = if rect.left - w - gap >= left {
+                    rect.left - w - gap
+                } else {
+                    rect.right + gap
+                };
+            }
+        } else if pt.x < work.left || pt.x >= work.right {
+            y = pt.y - h / 2;
+        }
+        (x.clamp(left, right), y.clamp(top, bottom), w, h)
+    }
+
+    pub(super) fn show(self, w: &Window, width: i32, height: i32) -> Result<()> {
+        let hwnd = hwnd(w)?;
+        let (x, y, width, height) = self.placement(width, height);
+        unsafe {
+            // GPUI creates an overlapped tool window. Win32 adds a caption
+            // frame even with no title bar, reducing the popup's client area.
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, ((style & !WS_CAPTION) | WS_POPUP) as isize);
+            let corners = DWMWCP_ROUND;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&corners as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            ensure!(
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_SHOWWINDOW | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+                ) != 0,
+                "无法显示通知区域面板"
+            );
+            SetForegroundWindow(hwnd);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn dismiss(w: &Window) {
+    if let Ok(hwnd) = hwnd(w) {
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
 
@@ -127,7 +249,9 @@ unsafe extern "system" fn shell_proc(
     if msg == CALLBACK && wp == ID {
         let action = match lp as u32 {
             WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => Some(Command::Restore),
-            WM_RBUTTONUP => popup(hwnd, MENU.get()),
+            WM_RBUTTONUP => Anchor::current()
+                .map(Command::Panel)
+                .or_else(|| popup(hwnd, MENU.get())),
             _ => None,
         };
         if action.is_some() {
@@ -170,6 +294,10 @@ impl Icon {
     pub(super) fn update(&self, menu: Menu) -> Option<Command> {
         MENU.set(menu);
         COMMAND.take()
+    }
+
+    pub(super) fn fallback(&self) {
+        COMMAND.set(popup(self.0, MENU.get()));
     }
 
     pub(super) fn hide(&self, en: bool) -> Result<()> {
@@ -228,5 +356,39 @@ impl Drop for Icon {
             Shell_NotifyIconW(NIM_DELETE, &data(self.0));
         }
         COMMAND.set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_clear_of_overflow_and_tracks_secondary_monitor_dpi() {
+        let mut anchor = Anchor {
+            point: POINT { x: -66, y: 993 },
+            work: RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1020,
+            },
+            overflow: None,
+            dpi: 144,
+        };
+        let (x, y, w, h) = anchor.placement(364, 444);
+        assert_eq!((w, h), (546, 666));
+        assert_eq!((x + w, y + h), (-15, 1005));
+        anchor.overflow = Some(RECT {
+            left: -350,
+            top: 790,
+            right: -10,
+            bottom: 1010,
+        });
+        let (x, y, w, h) = anchor.placement(364, 444);
+        assert_eq!((x + w, y + h), (-15, 775));
+        anchor.point = POINT { x: -1910, y: -10 };
+        anchor.overflow = None;
+        assert_eq!(anchor.placement(364, 444), (-1905, 15, 546, 666));
     }
 }

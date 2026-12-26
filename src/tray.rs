@@ -4,7 +4,13 @@ use gpui_kit::component::{
     checkbox::Checkbox,
 };
 
+#[cfg(windows)]
 mod native;
+#[cfg(target_os = "linux")]
+#[path = "tray/linux.rs"]
+mod native;
+#[cfg(windows)]
+mod panel;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +36,10 @@ impl CloseBehavior {
 #[derive(Clone, Copy)]
 enum Command {
     Restore,
+    #[cfg(windows)]
+    Panel(native::Anchor),
+    #[cfg(windows)]
+    Page(i32),
     Gateway,
     Exit,
     Unavailable,
@@ -74,6 +84,8 @@ enum Prompt {
 pub(super) struct Tray {
     main: AnyWindowHandle,
     icon: Option<native::Icon>,
+    #[cfg(windows)]
+    panel: panel::Panel,
     hidden: Vec<AnyWindowHandle>,
     prompt: Option<Prompt>,
     remember: bool,
@@ -91,6 +103,8 @@ impl Tray {
         Self {
             main: w.window_handle(),
             icon: None,
+            #[cfg(windows)]
+            panel: panel::Panel::default(),
             hidden: vec![],
             prompt: None,
             remember: false,
@@ -109,11 +123,17 @@ impl Tray {
         let icon = self.icon.as_ref().unwrap();
         icon.update(menu);
         icon.hide(menu.en)?;
+        #[cfg(target_os = "linux")]
+        w.minimize_window();
         for other in cx
             .windows()
             .into_iter()
             .filter(|handle| *handle != self.main)
         {
+            #[cfg(windows)]
+            if self.panel.is_window(other) {
+                continue;
+            }
             if other
                 .update(cx, |_, w, _| native::auxiliary(w, false))
                 .unwrap_or(false)
@@ -149,11 +169,25 @@ impl Manager {
         }
     }
 
-    pub(super) fn poll_tray(&self, cx: &mut Cx) {
+    pub(super) fn poll_tray(&mut self, cx: &mut Cx) {
+        #[cfg(windows)]
+        self.tray.panel.sample(
+            self.last_tick,
+            [
+                self.down as f32,
+                self.up as f32,
+                self.cpu as f32,
+                self.rss as f32,
+            ],
+        );
         let Some(icon) = &self.tray.icon else { return };
         let Some(action) = icon.update(self.menu()) else {
             return;
         };
+        self.defer_tray_command(action, cx);
+    }
+
+    fn defer_tray_command(&self, action: Command, cx: &mut Cx) {
         let main = self.tray.main;
         let owner = cx.weak_entity();
         cx.defer(move |cx| {
@@ -166,6 +200,16 @@ impl Manager {
     fn tray_command(&mut self, action: Command, w: &mut Window, cx: &mut Cx) {
         match action {
             Command::Restore => self.tray.show(w, cx),
+            #[cfg(windows)]
+            Command::Panel(anchor) => self.tray.panel.toggle(anchor, cx),
+            #[cfg(windows)]
+            Command::Page(page) => {
+                self.tray.show(w, cx);
+                if self.form.is_none() && !self.tray.asking() {
+                    self.go(page);
+                    self.focus.focus(w, cx);
+                }
+            }
             Command::Unavailable => {
                 self.tray.show(w, cx);
                 self.tray.icon.take();

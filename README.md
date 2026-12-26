@@ -1,14 +1,29 @@
-# ModelScope Manager 2.0.0
+# ModelScope Manager 2.0.1
 
-![源码版本 2.0.0](https://img.shields.io/badge/source-2.0.0-blue) ![Platform](https://img.shields.io/badge/platform-cross-platform) ![GPL-3.0](https://img.shields.io/badge/license-GPLv3-green)
+![源码版本 2.0.1](https://img.shields.io/badge/source-2.0.1-blue) ![Platform](https://img.shields.io/badge/platform-cross-platform) ![GPL-3.0](https://img.shields.io/badge/license-GPLv3-green)
 
-面向 Windows x64 的 ModelScope 模型与数据集管理器。使用 Rust、GPUI Kit 1.1.0 和独立的 ModelScope HTTP 客户端。GPL-3.0-only。
+面向 Windows x64 和 Linux x86_64 的 ModelScope 模型与数据集管理器。使用 Rust、GPUI Kit 1.1.0 和独立的 ModelScope HTTP 客户端。GPL-3.0-only。
 
 [项目开发手册](Project.md) · [更新日志与 1.x 发布记录](Changelog.md)
 
 ## 开始使用
 
-解压完整便携包，双击 `modelscope-manager.exe`。请保留同级 `embedded-tools` 目录。程序使用系统图形驱动，不需要安装 Python、Qt、WebView2 或 Rust。请将便携包解压到当前用户有写入权限的目录。如果系统缺少 VCRUNTIME140.dll，请安装微软 [Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+**Windows**　解压完整便携包，双击 `modelscope-manager.exe`。请保留同级 `embedded-tools` 目录。程序使用系统图形驱动，不需要安装 Python、Qt、WebView2 或 Rust。请将便携包解压到当前用户有写入权限的目录。如果系统缺少 VCRUNTIME140.dll，请安装微软 [Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+
+**Linux**　在可写目录保留完整包结构，运行以下命令。依赖 X11 或 Wayland、工作正常的 OpenGL 或 Vulkan 驱动及中文字体。Ubuntu 22.04 桌面可用下列命令补齐运行库，其他桌面可使用等效的 Secret Service 服务与文件选择器。
+
+```bash
+sudo apt install libxcb1 libxkbcommon-x11-0 libgl1-mesa-dri libegl1 mesa-vulkan-drivers fonts-noto-cjk libsecret-tools gnome-keyring xdg-desktop-portal-gtk xdg-utils git
+tar -xJf ModelScope-Manager-2.0.1-linux-x86_64.tar.xz
+cd ModelScope-Manager
+./modelscope-manager
+```
+
+- 配置、皮肤、索引和任务放在 `$XDG_DATA_HOME/modelscope-manager`，默认为 `~/.local/share/modelscope-manager`。Linux 使用系统密钥环保护加密密钥。保存令牌、WebDAV 密码和导入链接前请先解锁密钥环。Windows DPAPI 凭据需要在 Linux 重新录入。
+- 在「设置 → 常规」添加已安装播放器的可执行文件，例如 `/usr/bin/mpv`。Linux 不提供 VS-Player。图床和预览先查找本机 FFmpeg，缺失时可在「设置 → 插件」安装 Linux 主线包。Ubuntu 自带的旧版本可能缺少 AVIF 编码功能。
+- 同仓库复制、剪切和粘贴可用，下载到系统目录请点击「下载」。WebDAV 通过支持 `dav://` 的文件管理器打开。Linux 手动解压新版本更新，保留配置目录。
+
+### 首次使用
 
 1. 在「资源管理」点击「打开链接」即可浏览公开模型、数据集或子目录。也可以点击首页上的公开示例。
 2. 使用「添加账户」保存 ModelScope Token。普通令牌和 Admin 令牌共用一个入口。读写与删除由令牌权限和仓库授权决定。请按用途选择最小权限。
@@ -36,7 +51,7 @@
 
 ### 关闭窗口与后台运行
 
-点击关闭按钮后可选「关闭程序」「最小化到通知区域」或「取消」。留在后台时传输和 WebDAV 继续运行。双击通知区域图标即可恢复主窗口，右键可查看速度、切换 WebDAV 或退出。退出时如有任务正在进行，程序会再次确认。
+点击关闭按钮后可选「关闭程序」「最小化到通知区域」或「取消」。留在后台时传输和 WebDAV 继续运行。Windows 双击通知区域图标恢复主窗口，右键打开传输与资源面板，可查看上下行、进程 CPU 和内存曲线，切换 WebDAV 或进入设置。Linux 在支持 StatusNotifier 的桌面提供托盘菜单，可从任务栏恢复窗口。退出时如有任务正在进行，程序会再次确认。
 
 勾选「记住我的选择」后，可在「设置 → 常规 → 关闭窗口时」切换回「询问」。
 
@@ -102,9 +117,11 @@
 
 文件的「最后修改」采用最近一次更改该文件的提交时间，界面按本地时区显示，WebDAV 和 AList 返回相同的时间。文件夹采用已知子项中的最新时间。旧索引可按 F5 刷新或重新索引。无法确认时，界面显示 `—`，网关省略时间字段。
 
+AList V3 和 WebDAV 共享目录缓存。首次访问和缓存超过 15 秒后会核对远端提交，版本一致时复用本地索引或内存目录树。提交变化时重新读取目录。
+
 Windows 网络驱动器使用系统 WebClient。配置 WebClient 会申请管理员权限、修改系统设置并重启服务。固定磁盘模式需要 rclone 和 WinFsp。
 
-在「设置 → 插件」按需下载单文件版 VS-Player 和 FFmpeg。两者来自 [ARXChem/Software-List](https://modelscope.cn/datasets/ARXChem/Software-List)，安装前核对大小及 SHA-256。VS-Player 使用 `VS-GUI/VS-Player.exe`，安装后设为外部播放器。播放需要 FFmpeg 共享库，可先安装 FFmpeg 插件。安装器在 `ffmpeg/` 目录按文件名中的有效日期选择最新包，同一天优先选 shared 构建。启动播放器时仅为该进程追加插件目录，保留系统环境设置。基础包不含这些可选插件。
+Windows 在「设置 → 插件」按需下载单文件版 VS-Player 和 FFmpeg。两者来自 [ARXChem/Software-List](https://modelscope.cn/datasets/ARXChem/Software-List)，安装前核对大小及 SHA-256。VS-Player 使用 `VS-GUI/VS-Player.exe`，安装后设为外部播放器。播放需要 FFmpeg 共享库，可先安装 FFmpeg 插件。安装器在 `ffmpeg/` 目录按文件名中的有效日期选择最新包，同一天优先选 shared 构建。启动播放器时仅为该进程追加插件目录，保留系统环境设置。基础包不含这些可选插件。
 
 ## 主题与设置
 
@@ -130,7 +147,9 @@ transfer.png=3#85,4#60,5#60,6#80
 
 ## 构建、测试与发行
 
-源码使用 Rust 2024 edition、MSVC x64 和 Windows SDK。已使用 Rust 1.101.0 和 Visual Studio Build Tools 2026 构建。在项目根目录运行以下命令。
+Linux 在 x86_64 运行 `bash scripts/package-linux.sh` 构建并打包，内置工具下载后将核对固定 SHA-256。原生依赖见 [Project.md](Project.md)。
+
+Windows 源码使用 Rust 2024 edition、MSVC x64 和 Windows SDK。已使用 Rust 1.101.0 和 Visual Studio Build Tools 2026 构建。在项目根目录运行以下命令。
 
 ```powershell
 cargo fmt --all --check

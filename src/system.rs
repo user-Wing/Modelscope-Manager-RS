@@ -24,6 +24,19 @@ fn command() -> std::io::Result<Vec<u16>> {
         .collect())
 }
 
+pub fn is_admin() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+pub fn trim() {
+    unsafe {
+        use windows_sys::Win32::System::{
+            ProcessStatus::K32EmptyWorkingSet, Threading::GetCurrentProcess,
+        };
+        K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
 pub fn startup_enabled() -> bool {
     let Ok(expected) = command() else {
         return false;

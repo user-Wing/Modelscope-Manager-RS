@@ -208,17 +208,17 @@ impl Manager {
                 },
             );
         };
-        if program.is_file() {
+        if integration::is_executable(&program) {
             launch(self, program);
             return Ok(());
         }
         // 兼容 1.x 中已经移动的程序。只修复本次选中的条目，取消时不修改任何设置。
-        let dialog = AsyncFileDialog::new()
-            .set_parent(w)
-            .add_filter("应用程序", &["exe"]);
+        let dialog = AsyncFileDialog::new().set_parent(w);
+        #[cfg(windows)]
+        let dialog = dialog.add_filter("应用程序", &["exe"]);
         Self::choose(w, cx, dialog.pick_file(), move |s, file, _, _| {
             let path = PathBuf::from(file);
-            ensure!(path.is_file(), "请选择有效的播放器程序");
+            ensure!(integration::is_executable(&path), "请选择有效的播放器程序");
             if program.as_os_str().is_empty() {
                 s.c.settings.select_player(path.clone());
             } else {
@@ -277,7 +277,7 @@ impl Manager {
             "token" => self.ask(
                 id,
                 "添加账户",
-                "读取、写入和 Admin 令牌使用同一入口。令牌由 Windows DPAPI 加密，仅当前用户可用。",
+                if cfg!(windows) { "读取、写入和 Admin 令牌使用同一入口。令牌由 Windows DPAPI 加密，仅当前用户可用。" } else { "读取、写入和 Admin 令牌使用同一入口。加密密钥保存在系统密钥环中。" },
                 vec![
                     ("账户备注（可选）", String::new()),
                     ("ModelScope Token", String::new()),

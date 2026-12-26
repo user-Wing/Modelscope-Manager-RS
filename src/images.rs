@@ -91,7 +91,7 @@ fn arguments(
 }
 
 pub fn cli(app_dir: &Path, args: Vec<String>) -> Result<()> {
-    let data = app_dir.join("data");
+    let data = crate::data::data_dir(app_dir);
     let config = Config::load(&data)?;
     let (avif, paths) = arguments(args, config.settings.avif, avif_options(&config.settings))?;
     for path in &paths {
@@ -115,11 +115,9 @@ pub fn cli(app_dir: &Path, args: Vec<String>) -> Result<()> {
         validate_path(&remote)?;
     }
     let rate = config.settings.up.saturating_mul(1024);
-    let queue = Queue::open(
-        &data,
-        app_dir.join("embedded-tools/aria2-next/aria2-next.exe"),
-        move |id| config.client(id),
-    )?;
+    let queue = Queue::open(&data, crate::data::aria_path(app_dir), move |id| {
+        config.client(id)
+    })?;
     queue.set_limits(0, rate);
     let mut urls = Vec::new();
     for path in paths {

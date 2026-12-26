@@ -164,6 +164,35 @@ fn fresh_configuration_persists_encrypted_values_and_separate_indexes() -> Resul
 }
 
 #[test]
+fn gateway_only_reads_complete_snapshots_for_the_exact_mount_and_commit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path();
+    let mut m = Mount::parse("modelscope.cn/datasets/u/repo")?;
+    assert!(gateway_snapshot(data, &m, "v1").is_none());
+    assert!(!data.join("index.sqlite3").exists());
+    store_index(data, std::slice::from_ref(&m), &[], Some("v1"))?;
+    assert_eq!(gateway_snapshot(data, &m, "v1"), Some(vec![]));
+    m.account = "account".into();
+    assert!(gateway_snapshot(data, &m, "v1").is_none());
+    let files = vec![FileEntry {
+        path: "a/x".into(),
+        ..Default::default()
+    }];
+    store_index(data, std::slice::from_ref(&m), &files, Some("v2"))?;
+    assert!(gateway_snapshot(data, &m, "v1").is_none());
+    assert_eq!(gateway_snapshot(data, &m, "v2"), Some(files));
+    m.root = "a".into();
+    assert!(gateway_snapshot(data, &m, "v2").is_none());
+    m.root.clear();
+    let db = Connection::open(data.join("index.sqlite3"))?;
+    db.execute("UPDATE file_heads SET count=2", [])?;
+    assert!(gateway_snapshot(data, &m, "v2").is_none());
+    db.execute("UPDATE files SET items=x'00'", [])?;
+    assert!(gateway_snapshot(data, &m, "v2").is_none());
+    Ok(())
+}
+
+#[test]
 fn ini_import_export_preserves_settings_without_secrets() {
     let mut s = Settings::default();
     assert!(!s.rail_collapsed && !s.tree_collapsed);

@@ -151,6 +151,7 @@ mod tests {
     use crate::data::{Config, ExternalPlayer, Settings};
     use std::path::{Path, PathBuf};
 
+    #[cfg(windows)]
     #[test]
     fn legacy_player_json_and_qsettings_keep_names_default_and_order() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -180,6 +181,7 @@ external_players="[{\"name\":\"本地, 播放器\", \"path\":\"C:\\\\App 1\\\\mp
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn adding_vs_player_and_removing_defaults_preserves_other_programs() {
         let mut settings = Settings::default();
@@ -204,6 +206,32 @@ external_player=C:\Old\mpv.exe",
 external_players=[{"name":"播放器","path":"C:\\Program Files\\mpv.exe"}]"#,
         );
         assert_eq!(settings.player, Path::new(r"C:\Program Files\mpv.exe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_players_preserve_case_and_support_extensionless_programs() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = Config::load(dir.path())?;
+        let settings = &mut config.settings;
+        settings.import_ini("[General]\nexternal_player=/opt/My Player/mpv");
+        assert_eq!(settings.default_player().unwrap().name, "mpv");
+        settings.select_player(PathBuf::from("/opt/My Player/MPV"));
+        assert_eq!(settings.external_players.len(), 2);
+        settings.replace_player(
+            Path::new("/opt/My Player/MPV"),
+            ExternalPlayer::new("/usr/bin/vlc".into()),
+        )?;
+        assert_eq!(settings.default_player().unwrap().name, "vlc");
+        let mut imported = Settings::default();
+        imported.import_ini(&settings.export_ini());
+        assert_eq!(imported.external_players, settings.external_players);
+        assert_eq!(imported.player, settings.player);
+        config.save(dir.path())?;
+        assert_eq!(Config::load(dir.path())?.settings.player, imported.player);
+        imported.remove_player();
+        assert_eq!(imported.player, Path::new("/opt/My Player/mpv"));
+        Ok(())
     }
 
     #[cfg(debug_assertions)]
@@ -266,6 +294,12 @@ external_players=[{"name":"播放器","path":"C:\\Program Files\\mpv.exe"}]"#,
                     for exe in ["first.exe", "second.exe"] {
                         let path = s.data.join(exe);
                         std::fs::write(&path, b"fixture").unwrap();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                                .unwrap();
+                        }
                         s.apply_setting_path("player", path, w, cx).unwrap();
                     }
                     cx.notify();

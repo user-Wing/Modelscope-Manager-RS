@@ -8,18 +8,54 @@ use reqwest::{
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{self, Read, Seek, SeekFrom},
-    os::windows::process::CommandExt,
+    io::{self, Read, Seek},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::Duration,
 };
+#[cfg(windows)]
+use std::{io::SeekFrom, os::windows::process::CommandExt};
+
+#[cfg(windows)]
+pub(crate) const SEVEN: &str = "7zip-zstd/7z.exe";
+#[cfg(not(windows))]
+pub(crate) const SEVEN: &str = "7zip/7zz";
+const FFMPEG: &str = if cfg!(windows) {
+    "ffmpeg.exe"
+} else {
+    "ffmpeg"
+};
+
+pub fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+/// Use the same FFmpeg for AVIF previews and conversion, regardless of the working directory.
+pub fn find_ffmpeg(tools: &Path) -> Option<PathBuf> {
+    let paths = env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(tools.join("ffmpeg"))
+        .chain(env::split_paths(&paths).filter(|p| p.is_absolute()));
+    #[cfg(unix)]
+    let dirs = dirs
+        .chain(env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin")))
+        .chain(["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"].map(PathBuf::from));
+    dirs.map(|dir| dir.join(FFMPEG))
+        .find(|path| is_executable(path))
+}
 
 pub(crate) fn hidden(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.creation_flags(0x08000000)
-        .stdin(Stdio::null())
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd
@@ -81,8 +117,10 @@ impl RemoteFile {
 }
 
 pub fn play(player: &Path, client: &Client, repo: &Repo, path: &str) -> Result<()> {
+    ensure!(is_executable(player), "请选择有效的播放器程序");
     let file = RemoteFile::new(client, repo, path)?;
     let mut cmd = Command::new(player);
+    #[cfg(windows)]
     if player
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("VS-Player.exe"))
@@ -104,7 +142,14 @@ pub fn play(player: &Path, client: &Client, repo: &Repo, path: &str) -> Result<(
         }
     }
     if matches!(repo.visibility.to_lowercase().as_str(), "public" | "open") {
-        cmd.arg(&file.url).spawn()?;
+        let child = cmd.arg(&file.url).spawn()?;
+        #[cfg(unix)]
+        thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        #[cfg(windows)]
+        drop(child);
     } else {
         let ext = Path::new(path)
             .extension()
@@ -127,12 +172,16 @@ pub fn play(player: &Path, client: &Client, repo: &Repo, path: &str) -> Result<(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plugin {
+    #[cfg(windows)]
     VsPlayer,
     Ffmpeg,
+    #[cfg(windows)]
     Rclone,
+    #[cfg(windows)]
     WinFsp,
 }
 
+#[cfg(windows)]
 const PLAYER: &str = "VS-GUI/VS-Player.exe";
 
 struct Package {
@@ -142,11 +191,24 @@ struct Package {
     name: &'static str,
 }
 
-fn ffmpeg_date(path: &str) -> Option<u32> {
+fn ffmpeg_date(path: &str, linux: bool) -> Option<u32> {
     let name = path.strip_prefix("ffmpeg/")?.to_ascii_lowercase();
-    let stem = name
-        .strip_suffix(".7z")
-        .or_else(|| name.strip_suffix(".zip"))?;
+    let stem = if linux {
+        if name.contains("shared")
+            || !(name.contains("linux64")
+                || name.contains("linux-x64")
+                || name.contains("linux-x86_64"))
+        {
+            return None;
+        }
+        name.strip_suffix(".tar.xz")?
+    } else {
+        if name.contains("linux") || name.contains("arm64") || name.contains("macos") {
+            return None;
+        }
+        name.strip_suffix(".7z")
+            .or_else(|| name.strip_suffix(".zip"))?
+    };
     if !stem.starts_with("ffmpeg") || stem.contains(['/', '\\', ':']) {
         return None;
     }
@@ -173,17 +235,22 @@ fn ffmpeg_date(path: &str) -> Option<u32> {
 
 impl Plugin {
     fn package(self, entries: &[FileEntry]) -> Result<Package> {
-        let mut files = entries.iter().filter(|file| !file.is_dir);
         let (entry, name) = match self {
+            #[cfg(windows)]
             Self::VsPlayer => (
-                files
-                    .find(|file| file.path == PLAYER)
+                entries
+                    .iter()
+                    .find(|file| !file.is_dir && file.path == PLAYER)
                     .context("VS-GUI/VS-Player.exe not found")?,
                 "VS-Player.exe",
             ),
             Self::Ffmpeg => (
-                files
-                    .filter_map(|file| Some((ffmpeg_date(&file.path)?, file)))
+                entries
+                    .iter()
+                    .filter(|file| !file.is_dir)
+                    .filter_map(|file| {
+                        Some((ffmpeg_date(&file.path, cfg!(target_os = "linux"))?, file))
+                    })
                     .max_by_key(|(date, file)| {
                         (
                             *date,
@@ -193,8 +260,9 @@ impl Plugin {
                     })
                     .context("No dated FFmpeg archive found")?
                     .1,
-                "ffmpeg.exe",
+                FFMPEG,
             ),
+            #[cfg(windows)]
             Self::Rclone => {
                 return Ok(Package {
                     path: "rclone/rclone.7z".into(),
@@ -204,6 +272,7 @@ impl Plugin {
                     name: "rclone.exe",
                 });
             }
+            #[cfg(windows)]
             Self::WinFsp => {
                 return Ok(Package {
                     path: "winfsp/winfsp2025.msi".into(),
@@ -273,6 +342,7 @@ fn download(repo: &Repo, pkg: &Package, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn check_x64(path: &Path) -> Result<()> {
     let mut file = fs::File::open(path)?;
     let mut dos = [0; 64];
@@ -289,6 +359,7 @@ fn check_x64(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn install_player(path: &Path, tools: &Path) -> Result<PathBuf> {
     check_x64(path)?;
     let dir = tools.join("vs-player");
@@ -300,22 +371,72 @@ fn install_player(path: &Path, tools: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn extract_linux_ffmpeg(seven: &Path, archive: &Path, staging: &Path) -> Result<()> {
+    // Stream xz into the tar reader. A full intermediate tar costs over 500 MiB.
+    let mut xz = hidden(seven)
+        .args(["x", "-txz", "-so"])
+        .arg(archive)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let status = hidden(seven)
+        .args([
+            "e",
+            "-ttar",
+            "-si",
+            "-y",
+            "-ir!ffmpeg",
+            "-ir!ffprobe",
+            "-ir!LICENSE.txt",
+        ])
+        .stdin(xz.stdout.take().unwrap())
+        .current_dir(staging)
+        .status();
+    let complete = xz.wait()?.success();
+    ensure!(
+        status?.success() && complete,
+        "FFmpeg archive extraction failed"
+    );
+    for tool in ["ffmpeg", "ffprobe"] {
+        let path = staging.join(tool);
+        ensure!(path.symlink_metadata()?.is_file(), "Invalid FFmpeg file");
+        let mut header = [0; 20];
+        fs::File::open(&path)?.read_exact(&mut header)?;
+        ensure!(
+            header.starts_with(b"\x7fELF\x02\x01") && header[18..20] == [0x3e, 0],
+            "Expected a Linux x86-64 executable"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn install_plugin(app_dir: &Path, plugin: Plugin) -> Result<PathBuf> {
     let tools = app_dir.join("embedded-tools");
+    #[cfg(target_os = "linux")]
+    if let Some(existing) = find_ffmpeg(&tools) {
+        return Ok(existing);
+    }
     fs::create_dir_all(&tools)?;
     let temp = tempfile::tempdir_in(&tools)?;
     let repo = Repo::new("ARXChem/Software-List", "dataset");
-    let entries = if matches!(plugin, Plugin::VsPlayer | Plugin::Ffmpeg) {
-        Client::public().list_files(&repo)?
-    } else {
-        vec![]
+    let entries = match plugin {
+        #[cfg(windows)]
+        Plugin::Rclone | Plugin::WinFsp => vec![],
+        _ => Client::public().list_files(&repo)?,
     };
     let pkg = plugin.package(&entries)?;
     let path = temp.path().join(Path::new(&pkg.path).file_name().unwrap());
     download(&repo, &pkg, &path)?;
+    #[cfg(windows)]
     if plugin == Plugin::VsPlayer {
         return install_player(&path, &tools);
     }
+    #[cfg(windows)]
     if plugin == Plugin::WinFsp {
         let status = Command::new("msiexec.exe")
             .arg("/i")
@@ -334,15 +455,21 @@ pub fn install_plugin(app_dir: &Path, plugin: Plugin) -> Result<PathBuf> {
     }
     let staging = temp.path().join("unpacked");
     fs::create_dir(&staging)?;
-    let status = hidden(&tools.join("7zip-zstd/7z.exe"))
+    #[cfg(target_os = "linux")]
+    extract_linux_ffmpeg(&tools.join(SEVEN), &path, &staging)?;
+    #[cfg(windows)]
+    let status = hidden(&tools.join(SEVEN))
         .arg("x")
         .arg(path.canonicalize()?)
         .arg("-y")
         .current_dir(&staging)
         .status()?;
+    #[cfg(windows)]
     ensure!(status.success(), "Plugin archive extraction failed");
     let exe = find_binary(&staging, pkg.name).context("Plugin executable missing")?;
+    #[cfg(windows)]
     check_x64(&exe)?;
+    #[cfg(windows)]
     if plugin == Plugin::Rclone {
         ensure!(
             hidden(&exe).arg("version").status()?.success(),
@@ -377,6 +504,7 @@ pub fn install_plugin(app_dir: &Path, plugin: Plugin) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[cfg(windows)]
     #[test]
     #[ignore = "requires ModelScope connectivity, public data only"]
     fn public_plugin_archive_range() -> Result<()> {
@@ -386,11 +514,7 @@ mod tests {
         let package = Plugin::Ffmpeg.package(&files)?;
         let entries =
             crate::archive_entries(&root, &Client::public(), &repo, &package.path, package.size)?;
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.path.ends_with("ffmpeg.exe"))
-        );
+        assert!(entries.iter().any(|entry| entry.path.ends_with(FFMPEG)));
         Ok(())
     }
 
@@ -404,6 +528,97 @@ mod tests {
     }
 
     #[test]
+    fn linux_catalog_requires_the_right_architecture_and_archive() {
+        let valid = "ffmpeg/ffmpeg-master-20261225-linux64-gpl.tar.xz";
+        assert_eq!(ffmpeg_date(valid, true), Some(20261225));
+        assert_eq!(ffmpeg_date(valid, false), None);
+        for name in [
+            "ffmpeg/ffmpeg-20261231-shared.7z",
+            "ffmpeg/ffmpeg-20261231-linuxarm64-gpl.tar.xz",
+            "ffmpeg/ffmpeg-20261231-linux64-gpl-shared.tar.xz",
+            "ffmpeg/ffmpeg-20261231-linux64-gpl.tar.xz.sha256",
+            "ffmpeg/ffmpeg-20260229-linux64-gpl.tar.xz",
+            "ffmpeg/ffmpeg-20261231-linux64/../file.tar.xz",
+        ] {
+            assert_eq!(ffmpeg_date(name, true), None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut files = [entry(valid), entry("ffmpeg/ffmpeg-20261231-shared.7z")];
+            assert_eq!(Plugin::Ffmpeg.package(&files).unwrap().path, valid);
+            files[0].sha256.clear();
+            assert!(Plugin::Ffmpeg.package(&files).is_err());
+        }
+    }
+
+    #[test]
+    fn portable_ffmpeg_is_found_before_path() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tools = tmp.path().join("embedded-tools");
+        fs::create_dir_all(tools.join("ffmpeg"))?;
+        let executable = tools.join("ffmpeg").join(FFMPEG);
+        fs::write(&executable, b"fixture")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(find_ffmpeg(&tools).as_ref(), Some(&executable));
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+        }
+        assert_eq!(find_ffmpeg(&tools).as_ref(), Some(&executable));
+        #[cfg(target_os = "linux")]
+        assert_eq!(install_plugin(tmp.path(), Plugin::Ffmpeg)?, executable);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local Linux FFmpeg tar.xz specified by FFMPEG_LINUX_ARCHIVE"]
+    fn unpack_linux_package_without_running_it() -> Result<()> {
+        let archive = env::var_os("FFMPEG_LINUX_ARCHIVE").context("FFMPEG_LINUX_ARCHIVE")?;
+        let staging = tempfile::tempdir()?;
+        let seven = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../embedded-tools")
+            .join(SEVEN);
+        extract_linux_ffmpeg(&seven, Path::new(&archive), staging.path())?;
+        assert!(staging.path().join("LICENSE.txt").is_file());
+        assert!(!staging.path().join("ffplay").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "read-only public Linux FFmpeg catalog and archive, no execution"]
+    fn public_linux_ffmpeg_metadata_and_download() -> Result<()> {
+        let repo = Repo::new("ARXChem/Software-List", "dataset");
+        let files = Client::public().list_files(&repo)?;
+        let (_, file) = files
+            .iter()
+            .filter(|f| !f.is_dir)
+            .filter_map(|f| Some((ffmpeg_date(&f.path, true)?, f)))
+            .max_by_key(|(date, _)| *date)
+            .context("No Linux FFmpeg archive in catalog")?;
+        let root = tempfile::tempdir()?;
+        let archive = root.path().join("ffmpeg.tar.xz");
+        let package = Package {
+            path: file.path.clone(),
+            size: file.size,
+            sha256: file.sha256.to_ascii_lowercase(),
+            name: "ffmpeg",
+        };
+        ensure!(
+            package.size > 0 && package.sha256.len() == 64,
+            "Missing archive metadata"
+        );
+        download(&repo, &package, &archive)?;
+        let staging = root.path().join("bin");
+        fs::create_dir(&staging)?;
+        let seven = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../embedded-tools")
+            .join(SEVEN);
+        extract_linux_ffmpeg(&seven, &archive, &staging)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn catalog_prefers_latest_valid_date_not_name_or_first_result() -> Result<()> {
         let mut files = vec![
             entry("ffmpeg/ffmpeg-zzz-20260228.7z"),
@@ -415,10 +630,16 @@ mod tests {
             entry("ffmpegfreeui/ffmpeg-new-20271212.zip"),
             entry("VS-GUI/1.2.6.7z"),
             entry(PLAYER),
+            entry("ffmpeg/ffmpeg-master-20261225-linux64-gpl.tar.xz"),
+            entry("ffmpeg/ffmpeg-master-20261225-linux64-gpl.7z"),
+            entry("ffmpeg/ffmpeg-master-20261225-linux-x64.zip"),
         ];
         assert_eq!(Plugin::VsPlayer.package(&files)?.path, PLAYER);
         assert_eq!(Plugin::Ffmpeg.package(&files)?.path, files[1].path);
-        assert_eq!(ffmpeg_date("ffmpeg/ffmpeg-20240229.7z"), Some(20240229));
+        assert_eq!(
+            ffmpeg_date("ffmpeg/ffmpeg-20240229.7z", false),
+            Some(20240229)
+        );
         files[1].sha256.clear();
         assert!(Plugin::Ffmpeg.package(&files).is_err());
         files[8].size = 0;
@@ -426,6 +647,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn single_file_update_preserves_preferences_and_other_tools() -> Result<()> {
         let folder = tempfile::tempdir()?;
@@ -451,6 +673,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "downloads two public packages to a temporary directory, never launches either program"]
     fn verify_public_player_and_ffmpeg_without_running_them() -> Result<()> {

@@ -105,6 +105,7 @@ mod interaction {
         });
     }
 
+    #[cfg(windows)]
     #[gpui_kit::test]
     fn missing_shell_does_not_hide_or_remember_the_window(cx: &mut TestAppContext) {
         with_explorer(cx, |ui, manager| {

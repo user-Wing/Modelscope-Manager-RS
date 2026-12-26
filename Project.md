@@ -1,16 +1,20 @@
 # ModelScope Manager 项目开发手册
 
-本文沿用 1.x 项目手册的维护范围，按 2.0.0 的 Rust 工作区更新。安装、快捷键和迁移步骤见 [README](README.md)，版本沿革见 [Changelog](Changelog.md)。
+本文沿用 1.x 项目手册的维护范围，按 2.0.1 的 Rust 工作区更新。安装、快捷键和迁移步骤见 [README](README.md)，版本沿革见 [Changelog](Changelog.md)。
 
 ## 目标与运行环境
 
-管理器面向 Windows x64 上的 ModelScope 模型和数据集。常用工作包括管理多个账户、大文件传输、仓库内整理文件、按名称搜索、备份、图床、WebDAV 与 AList 映射。程序、内置工具和运行数据可以放在同一个可写目录。账户凭据由当前 Windows 用户保护，复制整个目录到别的设备后需要重新登录。
+管理器面向 Windows x64 和 Linux x86_64 上的 ModelScope 模型和数据集。常用工作包括管理多个账户、大文件传输、仓库内整理文件、按名称搜索、备份、图床、WebDAV 与 AList 映射。Windows 程序、内置工具和运行数据可以放在同一个可写目录。账户凭据由当前 Windows 用户保护，复制整个目录到别的设备后需要重新登录。
 
-正式入口是 `modelscope-manager.exe`。开发环境使用 Rust 2024 edition、MSVC、Windows SDK 和 Cargo。主程序没有 Python、Qt、WebView2 运行时依赖。迁移旧版时只读取用户选定的 1.x 数据目录。
+Windows 入口是 `modelscope-manager.exe`。开发环境使用 Rust 2024 edition、MSVC、Windows SDK 和 Cargo。主程序没有 Python、Qt、WebView2 运行时依赖。迁移旧版时只读取用户选定的 1.x 数据目录。
+
+Linux 入口为 `modelscope-manager`。使用 Rust 1.101、Cargo、C/C++ 工具链、pkg-config、CMake、libfontconfig、libwayland、libxkbcommon-x11、libxcb、libssl、libasound 及对应开发包。运行 `bash scripts/package-linux.sh`，在 `dist/` 输出 x86_64 压缩包和校验文件。测试下载器时请将脚本校验后的 aria2-next 和 7zz 放在 `embedded-tools/aria2-next/aria2-next` 和 `embedded-tools/7zip/7zz`，并在临时桌面会话中解锁测试密钥环。离线 FFmpeg 解包测试使用环境变量 `FFMPEG_LINUX_ARCHIVE` 指向本地 tar.xz 文件。
+
+`src/system_linux.rs` 负责自启和进程资源统计，`src/tray/linux.rs` 提供 StatusNotifier 菜单。Linux 数据目录遵循 XDG 约定。凭据通过 `crates/transfers/src/secret.rs` 使用 Secret Service 的随机密钥，以 AES-256-GCM 分别保护登录信息和敏感传输链接。密钥环不可用时拒绝保存敏感数据。
 
 ## 从 1.x 查找对应代码
 
-| 1.x 职责或模块 | 2.0.0 位置 | 维护要点 |
+| 1.x 职责或模块 | 2.0.1 位置 | 维护要点 |
 |---|---|---|
 | `main.py`、`app.py`、`page_shell.py` | `src/main.rs`、`src/view.rs` | GPUI Kit 初始化、窗口、导航、状态更新和后台任务 |
 | 仓库浏览、账户与远端操作 | `src/actions.rs`、`src/address.rs`、`src/drag.rs`、`src/file_clipboard.rs` | 路径相对仓库根目录。点击路径直接跳转，点击留白原位编辑 |
@@ -37,7 +41,7 @@
 - 文件路径区分大小写。多选复制、剪切粘贴和拖放均使用同仓库批量提交。目标已存在、目标处于所选目录内或源路径缺失时拒绝提交。Git 不保存空目录。
 - 纯 LFS 操作复用 SHA-256 对应的已有对象。普通文件及混合目录用 Git 的 `blob:none` 获取提交和树，生成新的树与提交。删除通过 OpenAPI 按路径提交，每批最多 100 个文件。跨批次删除可能部分成功。
 - `list_files` 供路径校验等快速操作使用。`list_files_with_dates` 供管理器、索引和网关使用。时间统一存成 UTC RFC 3339，界面按本地时区显示。大仓库缺时间时尝试从有限的 Git 历史和目录列表补齐，目录聚合子文件日期。缺失日期在界面显示为横线，网关不编造时间。
-- WebDAV 和 AList 共享虚拟目录树。每个数据源短时缓存元数据，网关内写操作会使相关缓存失效。自定义映射默认只读。私有文件的凭据不得进入播放器参数、日志、剪贴板或公开链接。
+- WebDAV 和 AList 共享虚拟目录树。网关按挂载身份核对 master 提交，匹配后只读复用 SQLite 快照，15 秒后复查版本，网关内写操作会使相关缓存失效。自定义映射默认只读。私有文件的凭据不得进入播放器参数、日志、剪贴板或公开链接。
 - 全量更新按账户、仓库类型和仓库 ID 分组。同组挂载共用远端请求，其他账户单独校验。服务端可确认版本时，按同一次提交并行请求数据集分页。先在内存中合并检查，再将列表和版本号写入同一 SQLite 事务。更新失败时保留旧数据并继续处理其他仓库。当前版本未变化时使用缓存，按 F5 可重试该仓库缺失的提交时间。
 
 ## 传输和本地状态
@@ -54,13 +58,13 @@
 
 分时限速表格在 `src/settings/schedule.rs`，保留原 INI 格式。每行由开始、结束时间和上下行限速组成，按本地时间每天执行。后面的时段优先，支持跨午夜。关闭设置 `close_behavior` 兼容 `ask`、`tray` 和 `close` 三种值，退出前再次检查活动任务。
 
-使用系统 DPAPI 保护 Token。旧版 `manager.sqlite3`、`settings.ini`、公共池、皮肤和历史由导入流程处理。不要分发账户目录、预览、临时文件或传输数据库。恢复或导入前保留原目录。
+Windows 使用系统 DPAPI 保护 Token。旧版 `manager.sqlite3`、`settings.ini`、公共池、皮肤和历史由导入流程处理。不要分发账户目录、预览、临时文件或传输数据库。恢复或导入前保留原目录。
 
 ## 外部工具和故障排查
 
 | 症状 | 检查方向 |
 |---|---|
-| 普通文件移动失败 | 检查仓库权限、Git for Windows 安装及服务端过滤能力。移动不自动下载正文重传 |
+| 普通文件移动失败 | 检查仓库权限、Git 安装及服务端过滤能力。移动不自动下载正文重传 |
 | 文件时间或索引缺失 | 先按 F5 刷新当前仓库，或点击更新索引。服务端未提供日期时可用 Git 补查 |
 | 资源管理器粘贴中断 | 确认管理器仍在运行、剪贴板未被替换、临时磁盘空间充足，检查 Windows 名称与路径限制 |
 | AVIF 转换或播放器启动失败 | FFmpeg 需要 libaom-av1 与 AVIF 封装器，单文件 VS-Player 还需要共享 DLL。插件页可安装 FFmpeg |

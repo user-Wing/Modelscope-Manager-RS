@@ -285,7 +285,12 @@ impl Manager {
                     )
                     .child(o(
                         "开机启动",
-                        "随 Windows 登录运行".into(),
+                        if cfg!(windows) {
+                            "随 Windows 登录运行"
+                        } else {
+                            "随桌面登录运行"
+                        }
+                        .into(),
                         flag(system::startup_enabled()),
                         "startup",
                     ))
@@ -375,8 +380,12 @@ impl Manager {
                     .child(
                         txt(
                             i18n::tr(
-                                "令牌由当前 Windows 用户加密保存。读写与删除权限以服务端为准。"
-                                    .into(),
+                                if cfg!(windows) {
+                                    "令牌由当前 Windows 用户加密保存。读写与删除权限以服务端为准。"
+                                } else {
+                                    "令牌使用系统密钥环保护。读写与删除权限以服务端为准。"
+                                }
+                                .into(),
                             ),
                             13.,
                             p.muted,
@@ -454,7 +463,7 @@ impl Manager {
                     })
                     .child(o(
                         "下载器",
-                        "aria2-next 3.1.5   ·   Windows x64".into(),
+                        format!("aria2-next 3.1.5   ·   {PLATFORM}"),
                         "发行说明",
                         "aria-site",
                     ))
@@ -531,33 +540,37 @@ impl Manager {
             }
             4 => body = body.child(self.plugins_view(cx)),
             _ => {
+                #[cfg(windows)]
+                {
+                    body = body
+                        .child(o(
+                            "启动时检查更新",
+                            "从公开数据集检查便携包".into(),
+                            flag(st.auto_update),
+                            "auto-update",
+                        ))
+                        .child(o(
+                            "程序版本",
+                            format!("v{}   ·   {PLATFORM}", env!("CARGO_PKG_VERSION")),
+                            "检查更新",
+                            "update",
+                        ))
+                        .child(o(
+                            "更新包",
+                            self.updating
+                                .as_ref()
+                                .map_or("下载完成后可安装".into(), |p| {
+                                    p.display().to_string()
+                                }),
+                            if self.updating.is_some() {
+                                "安装并重启"
+                            } else {
+                                "下载更新"
+                            },
+                            "package",
+                        ));
+                }
                 body = body
-                    .child(o(
-                        "启动时检查更新",
-                        "从公开数据集检查便携包".into(),
-                        flag(st.auto_update),
-                        "auto-update",
-                    ))
-                    .child(o(
-                        "程序版本",
-                        format!("v{}   ·   Windows x64", env!("CARGO_PKG_VERSION")),
-                        "检查更新",
-                        "update",
-                    ))
-                    .child(o(
-                        "更新包",
-                        self.updating
-                            .as_ref()
-                            .map_or("下载完成后可安装".into(), |p| {
-                                p.display().to_string()
-                            }),
-                        if self.updating.is_some() {
-                            "安装并重启"
-                        } else {
-                            "下载更新"
-                        },
-                        "package",
-                    ))
                     .child(o(
                         "本地数据",
                         self.data.display().to_string(),
@@ -611,7 +624,7 @@ impl Manager {
                             .child(strong("ModelScope Manager", 22., p.fg))
                             .child(txt(
                                 format!(
-                                    "v{}     Windows x64    ·    GPL-3.0-only",
+                                    "v{}     {PLATFORM}    ·    GPL-3.0-only",
                                     env!("CARGO_PKG_VERSION")
                                 ),
                                 13.,
@@ -633,7 +646,9 @@ impl Manager {
                     .gap_2()
                     .child(self.btn("使用说明", "book-open", "guide", false, cx))
                     .child(self.btn("第三方许可", "copyright", "notices", false, cx))
-                    .child(self.btn("检查更新", "refresh-cw", "update", true, cx)),
+                    .when(cfg!(windows), |r| {
+                        r.child(self.btn("检查更新", "refresh-cw", "update", true, cx))
+                    }),
             )
     }
     fn skin_picker(&self, cx: &Cx) -> impl IntoElement {
@@ -742,7 +757,10 @@ impl Manager {
     ) -> Result<()> {
         match id {
             "download-dir" => self.c.settings.download = p,
-            "player" => self.c.settings.select_player(p),
+            "player" => {
+                ensure!(integration::is_executable(&p), "请选择有效的播放器程序");
+                self.c.settings.select_player(p)
+            }
             "export-settings" => {
                 fs::write(p, self.c.settings.export_ini())?;
                 self.note("已导出常规设置");
@@ -830,6 +848,9 @@ impl Manager {
                     match id {
                         "download-dir" => dialog.set_directory(st.download).pick_folder().await,
                         "import-skin" => dialog.pick_folder().await,
+                        #[cfg(target_os = "linux")]
+                        "player" => dialog.pick_file().await,
+                        #[cfg(windows)]
                         "player" => dialog.add_filter("应用程序", &["exe"]).pick_file().await,
                         "import-settings" => dialog.add_filter("INI", &["ini"]).pick_file().await,
                         "export-settings" => dialog.set_file_name("settings.ini").save_file().await,
@@ -852,7 +873,7 @@ impl Manager {
             }
             "lang"=>{self.c.settings.english = !st.english;self.apply_setting_language(w, cx)},
             "startup"=>system::set_startup(!system::startup_enabled())?,"trim"=>self.c.settings.auto_trim = !st.auto_trim,
-            "free"=>unsafe{use windows_sys::Win32::System::{Threading::GetCurrentProcess,ProcessStatus::K32EmptyWorkingSet};K32EmptyWorkingSet(GetCurrentProcess());},
+            "free"=>system::trim(),
             "legacy"=>self.ask(id,"从 Python 版迁移","只读导入本机旧版的 Token 账户、仓库、索引、标签、备份、历史与皮肤。网页会话不导入。导入的队列保持暂停。",vec![("旧版 data 目录",String::new())],false,w,cx),
             "conflict"=>self.c.settings.conflict=(st.conflict+1)%3,
             "light"|"dark"|"system"=>{
@@ -863,10 +884,12 @@ impl Manager {
             "mapping"=>self.ask(id,"页面映射与亮度","格式为 页码#亮度，多页用英文逗号分隔，亮度 20–180。",vec![("例如 1#80,2#65,3#100",self.skin.pictures[self.skin_idx].1.clone())],false,w,cx),
             "picture-remove"=>{self.skin.pictures.remove(self.skin_idx);self.skin.save()?;self.pal(cx).apply(cx)}
             "auto-update"=>self.c.settings.auto_update = !st.auto_update,
+            #[cfg(windows)]
             "update"=>self.work("正在检查更新…",update::check,|s,v,_|{s.note(v.map_or("已是最新版本".into(),|v|format!("发现新版本 {v}，请前往设置中的维护页下载")));Ok(())}),
+            #[cfg(windows)]
             "package"=>if self.updating.is_some(){self.ask(id,"安装更新","将关闭程序并替换便携版文件，保留 data 目录。",vec![],true,w,cx)}else{let app=self.app.clone();self.work("正在下载更新…",move||update::download(&app),|s,path,_|{s.updating=Some(path);s.note("更新已校验，点击安装并重启");Ok(())})},
-            "data-dir"=>{std::process::Command::new("explorer.exe").arg(&self.data).spawn()?;}
-            "guide"|"notices"=>{std::process::Command::new("notepad.exe").arg(self.app.join(if id=="guide"{"README.md"}else{"THIRD_PARTY_NOTICES.md"})).spawn()?;}
+            "data-dir"=>{std::process::Command::new(if cfg!(windows) {"explorer.exe"} else {"xdg-open"}).arg(&self.data).spawn()?;}
+            "guide"|"notices"=>{std::process::Command::new(if cfg!(windows) {"notepad.exe"} else {"xdg-open"}).arg(self.app.join(if id=="guide"{"README.md"}else{"THIRD_PARTY_NOTICES.md"})).spawn()?;}
             "token-site"=>cx.open_url("https://modelscope.cn/my/myaccesstoken"),
             "aria-site"=>cx.open_url("https://github.com/AnInsomniacy/aria2-next/releases/tag/v3.1.5"),
             _=>bail!("无法执行该操作")
@@ -886,7 +909,7 @@ impl Manager {
             "edit-player" => {
                 let path = PathBuf::from(v[1].trim().trim_matches('"'));
                 ensure!(
-                    path == st.player || path.is_file(),
+                    path == st.player || integration::is_executable(&path),
                     "请选择有效的播放器程序"
                 );
                 st.replace_player(
@@ -992,6 +1015,7 @@ impl Manager {
                 self.skin.pictures[self.skin_idx].1 = a.into();
                 self.skin.save()?
             }
+            #[cfg(windows)]
             "package" => {
                 update::apply(&self.app, self.updating.as_ref().context("未下载更新")?)?;
                 self.stop_services();
