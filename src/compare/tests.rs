@@ -28,6 +28,44 @@ fn file(path: &str, size: u64, sha: &str) -> FileEntry {
 }
 
 #[test]
+fn large_picker_lists_only_immediate_children_and_stays_in_scope() {
+    let mut items = (0..20000)
+        .map(|i| file(&format!("root/一/series-{i}/sub/file"), 1, ""))
+        .collect::<Vec<_>>();
+    items.extend([
+        file("root/二/leaf", 2, ""),
+        file("root/direct-file", 3, ""),
+        file("root-other/escape/leaf", 4, ""),
+        file("root/.manager-trash/batch/item", 5, ""),
+        file("root/hidden/bin/item", 6, ""),
+        FileEntry {
+            path: "root/empty".into(),
+            is_dir: true,
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(
+        super::child_folders("root", items, "root/hidden"),
+        ["empty", "一", "二"]
+    );
+    assert_eq!(
+        super::child_folders(
+            "",
+            vec![
+                FileEntry {
+                    path: "根目录".into(),
+                    is_dir: true,
+                    ..Default::default()
+                },
+                file("readme", 1, "")
+            ],
+            ""
+        ),
+        ["根目录"]
+    );
+}
+
+#[test]
 fn independent_cloud_roots_align_paths_and_distinguish_missing_from_empty() {
     let a = cloud("u/s", "test/left");
     let b = cloud("u/p", "test/right");
@@ -275,7 +313,11 @@ fn comparison_picks_cloud_folders_and_previews_only_selected_changes(
             manager.update(cx, |s, cx| {
                 let p = s.compare.picker.as_mut().unwrap();
                 p.mount = s.current.clone();
-                p.names = vec!["root/first".into(), "root/second".into()];
+                p.dir = "root".into();
+                p.levels
+                    .insert("root".into(), vec!["first".into(), "second".into()]);
+                p.levels.insert("root/second".into(), vec!["leaf".into()]);
+                p.levels.insert("root/second/leaf".into(), vec![]);
                 s.folder_query
                     .update(cx, |q, cx| q.set_value("second", w, cx));
                 s.filter_cloud_dirs(cx);
@@ -284,6 +326,26 @@ fn comparison_picks_cloud_folders_and_previews_only_selected_changes(
             w.render_frame(cx);
         });
         click(ui, "cmp-choice-1");
+        ui.update(|_, cx| {
+            let ui = &manager.read(cx).compare;
+            assert!(
+                ui.picker.is_some(),
+                "entering a folder should not select it"
+            );
+            assert!(ui.ends[0].is_none());
+            let p = ui.picker.as_ref().unwrap();
+            assert_eq!(p.names(), ["leaf"]);
+            assert_eq!(p.hits, [0]);
+        });
+        click(ui, "cmp-choice-0");
+        assert!(ui.debug_bounds("cmp-choice-0").is_none());
+        assert!(ui.debug_bounds("cmp-use-folder").is_some());
+        click(ui, "cmp-picker-up");
+        click(ui, "cmp-choice-0");
+        click(ui, "cmp-crumb-0");
+        assert!(ui.debug_bounds("cmp-picker-up").is_none());
+        click(ui, "cmp-choice-1");
+        click(ui, "cmp-use-folder");
         ui.update(|w, cx| {
             manager.update(cx, |s, cx| {
                 assert!(

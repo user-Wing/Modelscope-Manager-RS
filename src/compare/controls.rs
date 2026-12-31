@@ -126,7 +126,7 @@ impl Manager {
         self.compare.picker = Some(Picker {
             side,
             target,
-            names: self
+            repositories: self
                 .c
                 .mounts
                 .iter()
@@ -153,7 +153,7 @@ impl Manager {
         if let Some(p) = &mut self.compare.picker {
             let q = self.folder_query.read(cx).value().trim().to_lowercase();
             p.hits = p
-                .names
+                .names()
                 .iter()
                 .enumerate()
                 .filter_map(|(i, n)| (q.is_empty() || n.to_lowercase().contains(&q)).then_some(i))
@@ -170,60 +170,81 @@ impl Manager {
         cx: &mut Cx,
     ) -> Result<()> {
         let p = self.compare.picker.as_mut().context("请重新选择目录")?;
-        if let Some(m) = p.mount.clone() {
-            let name = p.names.get(index).context("目录已变化")?.clone();
-            self.set_comparison_end(Location::Cloud(m, name), w, cx)?;
-            return Ok(());
+        let dir = if p.mount.is_some() {
+            let name = p.names().get(index).context("目录已变化")?;
+            join(&p.dir, name)
+        } else {
+            let m = self.c.mounts.get(index).context("挂载已移除")?.clone();
+            ensure!(p.target.is_none() || !m.public(), "目标仓库只读");
+            let root = m.root.clone();
+            p.mount = Some(m);
+            root
+        };
+        self.browse_cloud_dir(dir, w, cx)
+    }
+
+    pub(super) fn browse_cloud_dir(
+        &mut self,
+        dir: String,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        let p = self.compare.picker.as_mut().context("请重新选择目录")?;
+        let m = p.mount.clone().context("请先选择仓库")?;
+        ensure!(contains(&m.root, &dir), "目录超出挂载范围");
+        if !dir.is_empty() {
+            validate_path(&dir)?;
         }
-        let m = self.c.mounts.get(index).context("挂载已移除")?.clone();
-        ensure!(p.target.is_none() || !m.public(), "目标仓库只读");
-        let key = m.key();
-        p.mount = Some(m.clone());
-        p.names.clear();
-        p.hits.clear();
-        p.loading = true;
-        self.folder_query.update(cx, |q, cx| q.set_value("", w, cx));
         self.compare.picker_generation += 1;
         let generation = self.compare.picker_generation;
-        let data = self.data.clone();
+        p.dir.clone_from(&dir);
+        p.error = None;
+        let cached = p.levels.contains_key(&dir);
+        p.loading = !cached;
+        self.folder_query.update(cx, |q, cx| q.set_value("", w, cx));
+        self.filter_cloud_dirs(cx);
+        if cached {
+            self.note("请选择云端目录");
+            return Ok(());
+        }
         let cfg = self.c.clone();
         self.work(
-            "正在读取云端目录…",
+            "正在读取当前层的子目录…",
             move || {
-                Ok((|| -> Result<_> {
-                    let (_, items) = listing(&cfg, &data, &m)?;
-                    let mut dirs = BTreeSet::from([m.root.clone()]);
-                    for item in items {
-                        if !inside(&item.path, &m.root)
-                            || protected(&item.path, cfg.settings.trash_root.trim_matches('/'))
-                        {
-                            continue;
-                        }
-                        let mut path = if item.is_dir {
-                            item.path.as_str()
-                        } else {
-                            parent(&item.path)
-                        };
-                        while inside(path, &m.root)
-                            && !path.is_empty()
-                            && dirs.insert(path.to_owned())
-                        {
-                            path = parent(path)
-                        }
-                    }
-                    Ok(dirs.into_iter().collect())
-                })())
+                let read = || -> Result<_> {
+                    let items = cfg
+                        .client(&m.account)?
+                        .list_children_at(&m.repo, "master", &dir)?;
+                    Ok(child_folders(
+                        &dir,
+                        items,
+                        cfg.settings.trash_root.trim_matches('/'),
+                    ))
+                };
+                Ok(read())
             },
             move |s, dirs, cx| {
-                if s.compare.picker_generation == generation
-                    && let Some(p) = &mut s.compare.picker
-                    && p.mount.as_ref().is_some_and(|m| m.key() == key)
-                {
-                    p.loading = false;
-                    p.names = dirs?;
-                    s.filter_cloud_dirs(cx);
-                    s.note("请选择云端目录");
+                if s.compare.picker_generation != generation {
+                    return Ok(());
                 }
+                let Some(p) = &mut s.compare.picker else {
+                    return Ok(());
+                };
+                if p.mount.is_none() {
+                    return Ok(());
+                }
+                p.loading = false;
+                match dirs {
+                    Ok(names) => {
+                        p.levels.insert(p.dir.clone(), names);
+                    }
+                    Err(err) => {
+                        p.error = Some(err.to_string());
+                        return Err(err);
+                    }
+                }
+                s.filter_cloud_dirs(cx);
+                s.note("请选择云端目录");
                 Ok(())
             },
         );
@@ -427,6 +448,22 @@ impl Manager {
                     }
                     s.set_comparison_end(Location::Local(f.path().to_owned()), w, cx)
                 });
+            }
+            "cmp-use-folder" => {
+                let p = ui.picker.as_ref().context("未打开选择器")?;
+                let m = p.mount.clone().context("请先选择仓库")?;
+                ensure!(p.levels.contains_key(&p.dir), "请等待目录加载完成");
+                let end = Location::Cloud(m, p.dir.clone());
+                self.set_comparison_end(end, w, cx)?;
+            }
+            "cmp-picker-up" | "cmp-picker-retry" => {
+                let p = ui.picker.as_ref().context("未打开选择器")?;
+                let dir = if id == "cmp-picker-up" {
+                    parent(&p.dir).to_owned()
+                } else {
+                    p.dir.clone()
+                };
+                self.browse_cloud_dir(dir, w, cx)?;
             }
             "cmp-mounts" => {
                 let p = ui.picker.as_ref().context("未打开选择器")?;

@@ -171,7 +171,7 @@ impl Client {
         revision: &str,
         page: u64,
     ) -> Result<(Vec<FileEntry>, Option<u64>)> {
-        let fetch = || self.tree_page(repo, revision, page, None, true);
+        let fetch = || self.tree_page(repo, revision, page, "", true, None);
         match fetch() {
             Err(e)
                 if e.downcast_ref::<reqwest::Error>()
@@ -235,9 +235,14 @@ impl Client {
                         let Some((root, recursive)) = queue.lock().unwrap().next() else {
                             break;
                         };
-                        let Ok((items, _)) =
-                            self.tree_page(repo, revision, 1, Some(root), *recursive)
-                        else {
+                        let Ok((items, _)) = self.tree_page(
+                            repo,
+                            revision,
+                            1,
+                            root,
+                            *recursive,
+                            Some(Duration::from_secs(4)),
+                        ) else {
                             continue;
                         };
                         let mut entries = entries.lock().unwrap();

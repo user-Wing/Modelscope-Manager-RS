@@ -371,8 +371,9 @@ impl Client {
         repo: &Repo,
         revision: &str,
         page: u64,
-        root: Option<&str>,
+        root: &str,
         recursive: bool,
+        timeout: Option<Duration>,
     ) -> Result<(Vec<FileEntry>, Option<u64>)> {
         let dataset = repo.kind == "dataset";
         let endpoint = if dataset { "tree" } else { "files" };
@@ -381,11 +382,11 @@ impl Client {
             ("Revision", revision),
             ("Recursive", if recursive { "True" } else { "False" }),
         ]);
-        if let Some(root) = root {
-            request = request.timeout(Duration::from_secs(4));
-            if !root.is_empty() {
-                request = request.query(&[("Root", root)]);
-            }
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        if !root.is_empty() {
+            request = request.query(&[("Root", root)]);
         }
         if dataset {
             request = request.query(&[("PageNumber", page), ("PageSize", 3000)]);
@@ -410,10 +411,33 @@ impl Client {
 
     /// List all files at a branch, tag, or commit without changing any state.
     pub fn list_files_at(&self, repo: &Repo, revision: &str) -> Result<Vec<FileEntry>> {
+        self.list_tree(repo, revision, "", true)
+    }
+
+    /// Fetch one level of a repository without walking its descendants.
+    pub fn list_children_at(
+        &self,
+        repo: &Repo,
+        revision: &str,
+        root: &str,
+    ) -> Result<Vec<FileEntry>> {
+        if !root.is_empty() {
+            check_path(root)?;
+        }
+        self.list_tree(repo, revision, root, false)
+    }
+
+    fn list_tree(
+        &self,
+        repo: &Repo,
+        revision: &str,
+        root: &str,
+        recursive: bool,
+    ) -> Result<Vec<FileEntry>> {
         check_revision(revision)?;
         let mut entries = BTreeMap::new();
         for page in 1.. {
-            let (items, total) = self.tree_page(repo, revision, page, None, true)?;
+            let (items, total) = self.tree_page(repo, revision, page, root, recursive, None)?;
             let count = items.len();
             let previous = entries.len();
             for item in items {

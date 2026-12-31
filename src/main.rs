@@ -258,7 +258,8 @@ impl Manager {
         })
         .detach();
         let compare_query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索相对路径"));
-        let folder_query = cx.new(|cx| InputState::new(w, cx).placeholder("筛选仓库或目录"));
+        let folder_query =
+            cx.new(|cx| InputState::new(w, cx).placeholder("搜索当前层的仓库或子目录"));
         cx.subscribe(&compare_query, |s, _, e, cx| {
             if matches!(e, InputEvent::Change) {
                 s.filter_comparison(cx);

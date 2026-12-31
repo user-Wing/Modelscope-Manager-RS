@@ -517,10 +517,49 @@ struct Picker {
     side: usize,
     target: Option<Action>,
     mount: Option<Mount>,
+    dir: String,
+    levels: HashMap<String, Vec<String>>,
     loading: bool,
-    names: Vec<String>,
+    error: Option<String>,
+    repositories: Vec<String>,
     hits: Vec<usize>,
     scroll: UniformListScrollHandle,
+}
+
+impl Picker {
+    fn names(&self) -> &[String] {
+        if self.mount.is_some() {
+            self.levels
+                .get(&self.dir)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        } else {
+            &self.repositories
+        }
+    }
+}
+
+fn child_folders(dir: &str, entries: Vec<FileEntry>, trash: &str) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let path = if entry.is_dir {
+            entry.path.as_str()
+        } else {
+            parent(&entry.path)
+        };
+        if !inside(path, dir) || path.is_empty() {
+            continue;
+        }
+        let name = path[dir.len()..]
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap();
+        if validate_path(name).is_ok() && !protected(&join(dir, name), trash) {
+            names.insert(name.to_owned());
+        }
+    }
+    names.into_iter().collect()
 }
 
 #[derive(Default)]

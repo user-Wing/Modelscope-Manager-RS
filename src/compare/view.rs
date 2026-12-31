@@ -613,47 +613,94 @@ impl Manager {
             } else {
                 "选择右侧云端目录"
             };
-            card = card
-                .w(px(720.).min(size.width - px(64.)))
-                .child(
-                    row()
-                        .gap_2()
-                        .child(strong(title, 16., p.fg))
-                        .child(spacer())
-                        .when(dirs, |el| {
-                            el.child(self.btn("返回仓库", "arrow-left", "cmp-mounts", false, cx))
-                        })
-                        .when(picker.target.is_some(), |el| {
-                            el.child(self.btn(
-                                "本地文件夹…",
-                                "folder-open",
-                                "cmp-browse-local",
-                                false,
-                                cx,
-                            ))
-                        })
-                        .child(self.btn("取消", "", "cmp-close", false, cx)),
-                )
-                .child(txt(
-                    picker
-                        .mount
-                        .as_ref()
-                        .map(|m| m.repo.id.clone())
-                        .unwrap_or_else(|| "选择已挂载的仓库，再选择要比较的子目录".into()),
-                    12.,
-                    p.muted,
-                ))
-                .child(Input::new(&self.folder_query).cleanable(true));
+            card = card.w(px(720.).min(size.width - px(64.))).child(
+                row()
+                    .gap_2()
+                    .child(strong(title, 16., p.fg))
+                    .child(spacer())
+                    .when(dirs, |el| {
+                        el.child(self.btn("返回仓库", "arrow-left", "cmp-mounts", false, cx))
+                    })
+                    .when(picker.target.is_some(), |el| {
+                        el.child(self.btn(
+                            "本地文件夹…",
+                            "folder-open",
+                            "cmp-browse-local",
+                            false,
+                            cx,
+                        ))
+                    })
+                    .child(self.btn("取消", "", "cmp-close", false, cx)),
+            );
+            if let Some(m) = &picker.mount {
+                let mut trail = row().gap_1().min_w_0().h(px(32.));
+                if picker.dir != m.root {
+                    trail = trail.child(self.btn("上一级", "arrow-up", "cmp-picker-up", false, cx));
+                }
+                let root = (join(&m.repo.id, &m.root), m.root.clone());
+                for (i, (name, path)) in std::iter::once(root)
+                    .chain(crate::address::crumbs(&m.root, &picker.dir))
+                    .enumerate()
+                {
+                    let current = path == picker.dir;
+                    let tip = join(&m.repo.id, &path);
+                    trail = trail
+                        .child(ico(
+                            if i == 0 { "cloud" } else { "chevron-right" },
+                            14.,
+                            p.muted,
+                        ))
+                        .child(
+                            txt(name, 13., if current { p.fg } else { p.accent })
+                                .id(("cmp-crumb", i))
+                                .debug_selector(|| format!("cmp-crumb-{i}"))
+                                .min_w_0()
+                                .rounded_md()
+                                .px_1()
+                                .py_1()
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .when(!current, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |e| e.bg(rgb(p.hover)))
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            if let Err(e) = s.browse_cloud_dir(path.clone(), w, cx)
+                                            {
+                                                s.error(e);
+                                            }
+                                            cx.notify()
+                                        }))
+                                }),
+                        );
+                }
+                card = card.child(trail);
+            } else {
+                card = card.child(txt("选择已挂载的仓库，再逐级进入子目录", 12., p.muted));
+            }
+            card = card.child(Input::new(&self.folder_query).cleanable(true));
             if picker.hits.is_empty() {
-                card = card.child(txt(
-                    if picker.loading {
-                        "正在读取目录…"
-                    } else {
-                        "没有匹配项，请检查挂载或筛选条件。"
-                    },
-                    13.,
-                    p.muted,
-                ));
+                card = card.child(
+                    col()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(txt(
+                            if picker.loading {
+                                "正在读取目录…"
+                            } else if let Some(err) = &picker.error {
+                                err.as_str()
+                            } else if dirs && picker.names().is_empty() {
+                                "当前目录没有子目录，可以直接选择此目录。"
+                            } else {
+                                "当前层没有匹配项，请检查挂载或筛选条件。"
+                            },
+                            13.,
+                            p.muted,
+                        ))
+                        .when(picker.error.is_some(), |el| {
+                            el.child(self.btn("重试", "refresh-cw", "cmp-picker-retry", false, cx))
+                        }),
+                );
             } else {
                 card = card.child(
                     col()
@@ -671,12 +718,7 @@ impl Manager {
                                     range
                                         .map(|i| {
                                             let idx = picker.hits[i];
-                                            let name = &picker.names[idx];
-                                            let label = if name.is_empty() {
-                                                "/  仓库根目录".to_owned()
-                                            } else {
-                                                name.clone()
-                                            };
+                                            let label = picker.names()[idx].clone();
                                             row()
                                                 .id(("cmp-choice", idx))
                                                 .w_full()
@@ -693,6 +735,7 @@ impl Manager {
                                                     p.accent,
                                                 ))
                                                 .child(txt(label, 13., p.fg).min_w_0().flex_1())
+                                                .child(ico("chevron-right", 14., p.muted))
                                                 .on_click(cx.listener(move |s, _, w, cx| {
                                                     if let Err(e) = s.choose_cloud_dir(idx, w, cx) {
                                                         s.error(e);
@@ -708,6 +751,24 @@ impl Manager {
                             .min_h_0(),
                         )
                         .child(Scrollbar::vertical(&picker.scroll).mode(ScrollbarMode::Always)),
+                );
+            }
+            if dirs && !picker.loading && picker.error.is_none() {
+                card = card.child(
+                    row()
+                        .gap_2()
+                        .flex_none()
+                        .child(txt(
+                            format!(
+                                "当前层显示 {} / {} 个子目录",
+                                picker.hits.len(),
+                                picker.names().len()
+                            ),
+                            12.,
+                            p.muted,
+                        ))
+                        .child(spacer())
+                        .child(self.btn("选择当前目录", "check", "cmp-use-folder", true, cx)),
                 );
             }
         } else if let Some(panel) = &ui.panel {

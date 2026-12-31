@@ -1,6 +1,6 @@
 use super::*;
 
-fn crumbs(root: &str, folder: &str) -> Vec<(String, String)> {
+pub(super) fn crumbs(root: &str, folder: &str) -> Vec<(String, String)> {
     let mut path = root.to_owned();
     folder
         .strip_prefix(root)
