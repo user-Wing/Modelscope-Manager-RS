@@ -116,9 +116,9 @@ impl RemoteFile {
     }
 }
 
-pub fn play(player: &Path, client: &Client, repo: &Repo, path: &str) -> Result<()> {
+pub fn play(player: &Path, client: &Client, repo: &Repo, path: &str, size: u64) -> Result<()> {
     ensure!(is_executable(player), "请选择有效的播放器程序");
-    let file = RemoteFile::new(client, repo, path)?;
+    let url = start_media_proxy(client, repo, path, size)?;
     let mut cmd = Command::new(player);
     #[cfg(windows)]
     if player
@@ -141,33 +141,246 @@ pub fn play(player: &Path, client: &Client, repo: &Repo, path: &str) -> Result<(
             );
         }
     }
-    if matches!(repo.visibility.to_lowercase().as_str(), "public" | "open") {
-        let child = cmd.arg(&file.url).spawn()?;
-        #[cfg(unix)]
-        thread::spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-        });
-        #[cfg(windows)]
-        drop(child);
-    } else {
-        let ext = Path::new(path)
-            .extension()
-            .and_then(|s| s.to_str())
-            .filter(|s| s.len() <= 12 && s.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or("bin");
-        let mut local = tempfile::Builder::new()
-            .suffix(&format!(".{ext}"))
-            .tempfile()?;
-        io::copy(&mut file.get(None)?, &mut local)?;
-        let local = local.into_temp_path();
-        let mut child = cmd.arg(&local).spawn()?;
-        thread::spawn(move || {
-            let _ = child.wait();
-            drop(local);
-        });
-    }
+    let child = cmd.arg(&url).spawn()?;
+    #[cfg(unix)]
+    thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    #[cfg(windows)]
+    drop(child);
     Ok(())
+}
+
+fn media_mime(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "flv" => "video/x-flv",
+        "wmv" => "video/x-ms-wmv",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+fn parse_range_header(value: &str, size: u64) -> std::result::Result<Option<(u64, u64)>, ()> {
+    let value = value.trim();
+    let Some(spec) = value.strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        // Multiple ranges are not needed by media players; serve the full file.
+        return Ok(None);
+    }
+    let Some((start, end)) = spec.split_once('-') else {
+        return Err(());
+    };
+    if size == 0 {
+        return Err(());
+    }
+    if start.is_empty() {
+        let suffix: u64 = end.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = size.saturating_sub(suffix);
+        return Ok(Some((start, size - 1)));
+    }
+    let start: u64 = start.parse().map_err(|_| ())?;
+    if start >= size {
+        return Err(());
+    }
+    let end = if end.is_empty() {
+        size - 1
+    } else {
+        end.parse::<u64>().map_err(|_| ())?.min(size - 1)
+    };
+    if end < start {
+        return Err(());
+    }
+    Ok(Some((start, end)))
+}
+
+/// Serve one file behind an unpredictable loopback URL. The player never receives credentials.
+pub fn start_media_proxy(client: &Client, repo: &Repo, path: &str, size: u64) -> Result<String> {
+    start_proxy(client, repo, path, size, false)
+}
+
+pub fn start_download_proxy(client: &Client, repo: &Repo, path: &str, size: u64) -> Result<String> {
+    start_proxy(client, repo, path, size, true)
+}
+
+fn start_proxy(
+    client: &Client,
+    repo: &Repo,
+    path: &str,
+    size: u64,
+    download: bool,
+) -> Result<String> {
+    use std::sync::Arc;
+    let file = Arc::new(RemoteFile::new(client, repo, path)?);
+    let mime = media_mime(path);
+    let server = tiny_http::Server::http("127.0.0.1:0")
+        .map_err(|e| anyhow::anyhow!("无法启动本地媒体代理：{e}"))?;
+    let host = server
+        .server_addr()
+        .to_ip()
+        .context("媒体代理端口无效")?
+        .to_string();
+    let prefix = format!("/media/{}", uuid::Uuid::new_v4().simple());
+    let url = format!("http://{host}{prefix}");
+    let disposition = download.then(|| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let encoded =
+            percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
+        format!("attachment; filename*=UTF-8''{encoded}")
+    });
+    thread::Builder::new()
+        .name("modelscope-media".into())
+        .spawn(move || {
+            loop {
+                let request = match server.recv_timeout(Duration::from_secs(300)) {
+                    Ok(Some(req)) => req,
+                    Ok(None) if Arc::strong_count(&file) > 1 => continue,
+                    _ => break,
+                };
+                if request.url() != prefix
+                    || !request
+                        .headers()
+                        .iter()
+                        .any(|h| h.field.equiv("Host") && h.value.as_str() == host)
+                {
+                    let _ = request.respond(tiny_http::Response::empty(404));
+                    continue;
+                }
+                if !matches!(request.method().as_str(), "GET" | "HEAD") {
+                    let _ = request.respond(tiny_http::Response::empty(405));
+                    continue;
+                }
+                if Arc::strong_count(&file) > 12 {
+                    let _ = request.respond(tiny_http::Response::empty(503));
+                    continue;
+                }
+                let file = file.clone();
+                let disposition = disposition.clone();
+                thread::spawn(move || {
+                    let _ = serve_media_request(request, &file, size, mime, disposition.as_deref());
+                });
+            }
+        })
+        .context("无法启动媒体代理线程")?;
+    Ok(url)
+}
+
+fn serve_media_request(
+    request: tiny_http::Request,
+    file: &RemoteFile,
+    size: u64,
+    mime: &str,
+    disposition: Option<&str>,
+) -> io::Result<()> {
+    use tiny_http::{Header, Response as LocalResponse, StatusCode};
+    let hdr =
+        |name: &str, value: &str| Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap();
+    let mut headers = vec![
+        hdr("Content-Type", mime),
+        hdr("Accept-Ranges", "bytes"),
+        hdr("Cache-Control", "no-store"),
+        hdr("X-Content-Type-Options", "nosniff"),
+        hdr("Access-Control-Allow-Origin", "*"),
+        hdr("Access-Control-Expose-Headers", "Content-Range"),
+    ];
+    if let Some(value) = disposition {
+        headers.push(hdr("Content-Disposition", value));
+    }
+    let range = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map_or(Ok(None), |h| parse_range_header(h.value.as_str(), size));
+    let (status, start, len, range_header) = match range {
+        Err(()) => {
+            headers.push(hdr("Content-Range", &format!("bytes */{size}")));
+            return request.respond(LocalResponse::new(
+                StatusCode(416),
+                headers,
+                io::empty(),
+                Some(0),
+                None,
+            ));
+        }
+        Ok(Some((start, end))) => {
+            headers.push(hdr("Content-Range", &format!("bytes {start}-{end}/{size}")));
+            (
+                206,
+                start,
+                end - start + 1,
+                Some(format!("bytes={start}-{end}")),
+            )
+        }
+        Ok(None) => (200, 0, size, None),
+    };
+    if request.method() == &tiny_http::Method::Head || size == 0 {
+        return request.respond(
+            LocalResponse::new(
+                StatusCode(status),
+                headers,
+                io::empty(),
+                Some(len as usize),
+                None,
+            )
+            .with_chunked_threshold(usize::MAX),
+        );
+    }
+    let Ok(mut upstream) = file.get(range_header.as_deref()) else {
+        return request.respond(LocalResponse::empty(502));
+    };
+    // The CDN can reply with either a 206, a 200 slice, or a full 200 response.
+    let sliced = upstream.status().as_u16() == 206 || upstream.content_length() == Some(len);
+    if upstream
+        .content_length()
+        .is_some_and(|n| n != if sliced { len } else { size })
+    {
+        return request.respond(LocalResponse::empty(502));
+    }
+    if !sliced
+        && start != 0
+        && io::copy(&mut upstream.by_ref().take(start), &mut io::sink())? != start
+    {
+        return request.respond(LocalResponse::empty(502));
+    }
+    request.respond(
+        LocalResponse::new(
+            StatusCode(status),
+            headers,
+            upstream.take(len),
+            Some(len as usize),
+            None,
+        )
+        .with_chunked_threshold(usize::MAX),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,6 +728,39 @@ mod tests {
         let entries =
             crate::archive_entries(&root, &Client::public(), &repo, &package.path, package.size)?;
         assert!(entries.iter().any(|entry| entry.path.ends_with(FFMPEG)));
+        Ok(())
+    }
+
+    #[test]
+    fn media_head_and_ranges_do_not_require_an_upstream_body() -> Result<()> {
+        let repo = Repo::new("u/r", "dataset");
+        let url = start_download_proxy(&Client::public(), &repo, "test/甲.mp4", 100000)?;
+        let http = Http::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let head = http.head(&url).send()?;
+        assert_eq!(head.headers()["content-length"], "100000");
+        assert!(
+            head.headers()["content-disposition"]
+                .to_str()?
+                .contains("%E7%94%B2")
+        );
+        let suffix = http.head(&url).header("Range", "bytes=-65536").send()?;
+        assert_eq!(suffix.status(), 206);
+        assert_eq!(
+            suffix.headers()["content-range"],
+            "bytes 34464-99999/100000"
+        );
+        assert_eq!(suffix.headers()["content-length"], "65536");
+        assert_eq!(
+            http.get(&url)
+                .header("Range", "bytes=100000-")
+                .send()?
+                .status(),
+            416
+        );
+        assert_eq!(http.head(format!("{url}extra")).send()?.status(), 404);
         Ok(())
     }
 

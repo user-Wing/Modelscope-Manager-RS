@@ -86,6 +86,21 @@ impl Client {
         revision: &str,
         progress: &(dyn Fn(usize, usize) + Sync),
     ) -> Result<Vec<FileEntry>> {
+        self.immutable_files(repo, revision, progress, true)
+    }
+
+    /// Parallel immutable listing for history, without supplemental date requests.
+    pub fn snapshot_files(&self, repo: &Repo, revision: &str) -> Result<Vec<FileEntry>> {
+        self.immutable_files(repo, revision, &|_, _| {}, false)
+    }
+
+    fn immutable_files(
+        &self,
+        repo: &Repo,
+        revision: &str,
+        progress: &(dyn Fn(usize, usize) + Sync),
+        with_dates: bool,
+    ) -> Result<Vec<FileEntry>> {
         ensure!(
             revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
             "仓库提交 ID 无效"
@@ -93,11 +108,12 @@ impl Client {
         let (mut entries, total) = self.index_page(repo, revision, 1)?;
         let total = index_total(repo.kind == "dataset", total, entries.len())?;
         progress(entries.len(), total);
-        let counts = entries.iter().filter(|e| missing(e)).count();
         std::thread::scope(|scope| -> Result<()> {
             // Large datasets can start with several pages containing only directories.
-            let git = (counts > 200 || (total > entries.len() && entries.iter().all(|e| e.is_dir)))
-                .then(|| scope.spawn(|| self.recent_commit_dates(repo, Some(revision))));
+            let git = (with_dates
+                && (entries.iter().filter(|e| missing(e)).count() > 200
+                    || (total > entries.len() && entries.iter().all(|e| e.is_dir))))
+            .then(|| scope.spawn(|| self.recent_commit_dates(repo, Some(revision))));
             if repo.kind == "dataset" && entries.len() < total {
                 ensure!(!entries.is_empty(), "数据集首个分页为空");
                 let pages = total.div_ceil(entries.len());
@@ -140,8 +156,10 @@ impl Client {
                     && !entries.windows(2).any(|w| w[0].path == w[1].path),
                 "数据集分页重复或不完整"
             );
-            let dates = git.and_then(|task| task.join().ok()?.ok());
-            self.complete_dates(repo, revision, &mut entries, dates);
+            if with_dates {
+                let dates = git.and_then(|task| task.join().ok()?.ok());
+                self.complete_dates(repo, revision, &mut entries, dates);
+            }
             Ok(())
         })?;
         Ok(entries)

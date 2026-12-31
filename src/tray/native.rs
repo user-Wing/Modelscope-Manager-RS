@@ -172,6 +172,19 @@ impl Anchor {
                 ) != 0,
                 "无法显示通知区域面板"
             );
+            // A DPI change at unchanged physical size can skip WM_SIZE. GPUI
+            // then keeps the hidden popup's logical size from the old DPI.
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) != 0 {
+                let scale = GetDpiForWindow(hwnd) as f32 / 96.;
+                let logical = w.bounds().size;
+                if (logical.width.as_f32() * scale).round() as i32 != client.right
+                    || (logical.height.as_f32() * scale).round() as i32 != client.bottom
+                {
+                    let dimensions = client.right | (client.bottom << 16);
+                    SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, dimensions as isize);
+                }
+            }
             SetForegroundWindow(hwnd);
         }
         Ok(())
@@ -357,6 +370,36 @@ impl Drop for Icon {
         }
         COMMAND.set(None);
     }
+}
+
+#[cfg(test)]
+pub(super) fn simulate_dpi_change(w: &Window) -> Anchor {
+    let anchor = Anchor::current().unwrap();
+    let handle = hwnd(w).unwrap();
+    unsafe {
+        let dpi = GetDpiForWindow(handle) as usize;
+        let mut rect = RECT::default();
+        GetWindowRect(handle, &mut rect);
+        let change = |dpi: usize| {
+            SendMessageW(
+                handle,
+                WM_DPICHANGED,
+                dpi | dpi << 16,
+                &rect as *const RECT as isize,
+            );
+        };
+        change(dpi * 2);
+        let mut client = RECT::default();
+        GetClientRect(handle, &mut client);
+        SendMessageW(
+            handle,
+            WM_SIZE,
+            0,
+            (client.right | client.bottom << 16) as isize,
+        );
+        change(dpi);
+    }
+    anchor
 }
 
 #[cfg(test)]

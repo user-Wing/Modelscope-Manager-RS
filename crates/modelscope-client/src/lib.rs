@@ -14,9 +14,14 @@ use std::{
     time::Duration,
 };
 
+mod copy;
 mod dates;
 mod git;
+mod resumable;
 mod upload;
+
+pub use copy::{CopyOptions, CopyReport};
+pub use resumable::{BatchUploadReport, MULTIPART_THRESHOLD};
 
 const HOST: &str = "https://www.modelscope.cn";
 static WRITES: Mutex<()> = Mutex::new(());
@@ -28,6 +33,39 @@ pub struct Repo {
     pub kind: String,
     pub visibility: String,
     pub updated: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RevisionInfo {
+    pub name: String,
+    /// `branch` or `tag`
+    pub kind: String,
+    pub created_at: i64,
+    pub commit_id: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoMeta {
+    pub display_name: String,
+    pub description: String,
+    pub private: bool,
+    pub gated: bool,
+    pub file_size: u64,
+    pub downloads: u64,
+    pub license: String,
+    pub created_at: String,
+    pub last_modified: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommitInfo {
+    pub id: String,
+    pub timestamp: i64,
+    pub subject: String,
+    pub paths: Vec<String>,
 }
 
 impl Repo {
@@ -367,9 +405,15 @@ impl Client {
     }
 
     pub fn list_files(&self, repo: &Repo) -> Result<Vec<FileEntry>> {
+        self.list_files_at(repo, "master")
+    }
+
+    /// List all files at a branch, tag, or commit without changing any state.
+    pub fn list_files_at(&self, repo: &Repo, revision: &str) -> Result<Vec<FileEntry>> {
+        check_revision(revision)?;
         let mut entries = BTreeMap::new();
         for page in 1.. {
-            let (items, total) = self.tree_page(repo, "master", page, None, true)?;
+            let (items, total) = self.tree_page(repo, revision, page, None, true)?;
             let count = items.len();
             let previous = entries.len();
             for item in items {
@@ -387,12 +431,67 @@ impl Client {
     }
 
     pub fn download_url(&self, repo: &Repo, path: &str) -> Result<String> {
+        self.download_url_at(repo, path, "master")
+    }
+
+    pub fn download_url_at(&self, repo: &Repo, path: &str, revision: &str) -> Result<String> {
+        check_revision(revision)?;
         check_path(path)?;
         let mut url = Url::parse(&format!("{HOST}/api/v1/{}/repo", repo.segment()?))?;
         url.query_pairs_mut()
-            .append_pair("Revision", "master")
+            .append_pair("Revision", revision)
             .append_pair("FilePath", path);
         Ok(url.into())
+    }
+
+    /// Branches and tags exposed by the legacy revision endpoint.
+    pub fn revisions(&self, repo: &Repo) -> Result<Vec<RevisionInfo>> {
+        let url = format!("{HOST}/api/v1/{}/revisions", repo.segment()?);
+        let body = response_json(self.request(Method::GET, &url)?.send()?)?;
+        let map = data(&body)
+            .get("RevisionMap")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut revisions = Vec::new();
+        for (key, kind) in [("Branches", "branch"), ("Tags", "tag")] {
+            let Some(items) = map.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                let name = string_field(item, &["Revision", "Name", "name", "TagName"]);
+                if name.is_empty() {
+                    continue;
+                }
+                revisions.push(RevisionInfo {
+                    name,
+                    kind: kind.into(),
+                    created_at: item["CreatedAt"]
+                        .as_i64()
+                        .or_else(|| item["created_at"].as_i64())
+                        .unwrap_or(0),
+                    commit_id: string_field(item, &["CommitId", "commit_id", "Sha", "sha"]),
+                });
+            }
+        }
+        Ok(revisions)
+    }
+
+    /// Public repository metadata from the OpenAPI surface.
+    pub fn repo_meta(&self, repo: &Repo) -> Result<RepoMeta> {
+        let url = format!("{HOST}/openapi/v1/{}", repo.segment()?);
+        let body = response_json(self.request(Method::GET, &url)?.send()?)?;
+        let d = data(&body);
+        Ok(RepoMeta {
+            display_name: string_field(d, &["display_name", "name"]),
+            description: string_field(d, &["description"]),
+            private: d["private"] == true,
+            gated: d["gated"] == true,
+            file_size: d["file_size"].as_u64().unwrap_or_default(),
+            downloads: d["downloads"].as_u64().unwrap_or_default(),
+            license: string_field(d, &["license"]),
+            created_at: string_field(d, &["created_at"]),
+            last_modified: string_field(d, &["last_modified"]),
+        })
     }
 
     fn require_auth(&self) -> Result<()> {
@@ -447,6 +546,17 @@ impl Client {
         );
         Ok(())
     }
+}
+
+fn check_revision(revision: &str) -> Result<()> {
+    ensure!(
+        !revision.is_empty()
+            && revision.len() <= 200
+            && !revision.contains(['\\', '\0', ' ', '\t', '\n', '\r', '?', '#', '%'])
+            && !revision.split('/').any(|s| matches!(s, "" | "." | "..")),
+        "无效的版本引用"
+    );
+    Ok(())
 }
 
 fn delete_action(path: &str) -> Value {

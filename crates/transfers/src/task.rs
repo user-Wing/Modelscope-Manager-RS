@@ -104,7 +104,7 @@ pub(super) fn run(q: &Queue, job: &Job) -> Result<()> {
                 Vec::new(),
             )
         } else {
-            let url = client.download_url(&repo, &job.remote)?;
+            let url = client.download_url_at(&repo, &job.remote, &job.revision)?;
             let headers = client.download_headers(&url)?;
             (url, headers)
         };
@@ -139,35 +139,41 @@ pub(super) fn run(q: &Queue, job: &Job) -> Result<()> {
     let mut last_bytes = 0;
     let mut budget = Instant::now();
     let mut speed = 0;
-    let result = client.upload_file(&repo, &job.local, &job.remote, move |delta| {
-        queue.wait(id)?;
-        let limit = queue.0.upload_limit.load(Ordering::Relaxed);
-        if limit > 0 && delta > 0 {
-            let start = budget.max(Instant::now());
-            loop {
-                let current = queue.0.upload_limit.load(Ordering::Relaxed);
-                if current == 0 {
-                    break;
+    let result = client.upload_file_resumable(
+        &repo,
+        &job.local,
+        &job.remote,
+        Some(&q.0.data),
+        move |delta| {
+            queue.wait(id)?;
+            let limit = queue.0.upload_limit.load(Ordering::Relaxed);
+            if limit > 0 && delta > 0 {
+                let start = budget.max(Instant::now());
+                loop {
+                    let current = queue.0.upload_limit.load(Ordering::Relaxed);
+                    if current == 0 {
+                        break;
+                    }
+                    let delay = Duration::from_secs_f64(delta as f64 / current as f64);
+                    let left = delay.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    thread::sleep(left.min(Duration::from_millis(100)));
+                    queue.wait(id)?;
                 }
-                let delay = Duration::from_secs_f64(delta as f64 / current as f64);
-                let left = delay.saturating_sub(start.elapsed());
-                if left.is_zero() {
-                    break;
-                }
-                thread::sleep(left.min(Duration::from_millis(100)));
-                queue.wait(id)?;
+                budget = Instant::now();
             }
-            budget = Instant::now();
-        }
-        bytes = bytes.saturating_add(delta).min(size);
-        if last.elapsed() >= Duration::from_millis(250) {
-            speed = ((bytes - last_bytes) as f64 / last.elapsed().as_secs_f64()) as u64;
-            last = Instant::now();
-            last_bytes = bytes;
-        }
-        queue.progress(id, Phase::Upload, bytes, size, speed);
-        Ok(())
-    });
+            bytes = bytes.saturating_add(delta).min(size);
+            if last.elapsed() >= Duration::from_millis(250) {
+                speed = ((bytes - last_bytes) as f64 / last.elapsed().as_secs_f64()) as u64;
+                last = Instant::now();
+                last_bytes = bytes;
+            }
+            queue.progress(id, Phase::Upload, bytes, size, speed);
+            Ok(())
+        },
+    );
     if job.direction == Direction::Import {
         let _ = fs::remove_file(&job.local);
     }

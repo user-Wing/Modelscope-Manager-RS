@@ -16,19 +16,7 @@ use windows::Win32::{
 };
 
 fn read_range(file: &RemoteFile, offset: u64, count: u64) -> Result<Vec<u8>> {
-    let end = offset + count - 1;
-    let resp = file.get(Some(&format!("bytes={offset}-{end}")))?;
-    ensure!(
-        resp.status() == 206
-            && resp.headers().get("content-range").is_some_and(|v| v
-                .as_bytes()
-                .starts_with(format!("bytes {offset}-{end}/").as_bytes())),
-        "The server does not support the requested byte range"
-    );
-    let mut data = Vec::with_capacity(count as usize);
-    resp.take(count + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 == count, "Range size mismatch");
-    Ok(data)
+    read_range_tolerant(file, offset, count, 0)
 }
 
 fn member(name: &str, is_dir: bool, size: u64) -> Option<FileEntry> {
@@ -76,10 +64,10 @@ fn text(field: &[u8]) -> String {
         .to_string()
 }
 
-fn tar_listing(
+fn tar_index(
     size: u64,
     mut header: impl FnMut(u64) -> Result<Vec<u8>>,
-) -> Result<Vec<FileEntry>> {
+) -> Result<Vec<(FileEntry, u64)>> {
     let mut entries = Vec::new();
     let mut offset = 0;
     for _ in 0..10_000 {
@@ -113,7 +101,7 @@ fn tar_listing(
         if matches!(block[156], 0 | b'0' | b'5')
             && let Some(entry) = member(&name, block[156] == b'5', len)
         {
-            entries.push(entry);
+            entries.push((entry, offset + 512));
         }
         offset += 512 + len.div_ceil(512) * 512;
         ensure!(offset <= size, "Truncated TAR");
@@ -140,7 +128,12 @@ pub fn archive_entries(
         .to_ascii_lowercase();
     let file = RemoteFile::new(client, repo, path)?;
     let head_len = match ext.as_str() {
-        "tar" => return tar_listing(size, |offset| read_range(&file, offset, 512)),
+        "tar" => {
+            return Ok(tar_index(size, |offset| read_range(&file, offset, 512))?
+                .into_iter()
+                .map(|(e, _)| e)
+                .collect());
+        }
         "7z" => 64 * 1024,
         "zip" => 1024 * 1024,
         "iso" => 4 * 1024 * 1024,
@@ -210,6 +203,159 @@ pub fn archive_entries(
     Ok(list)
 }
 
+/// ModelScope's download endpoint normally answers range requests with HTTP
+/// 200 and only the requested slice (without Content-Range), and some CDN
+/// nodes ignore the Range header entirely. Accept both shapes and normalise
+/// the bytes to exactly `count` bytes starting at `offset`.
+fn read_range_tolerant(file: &RemoteFile, offset: u64, count: u64, _total: u64) -> Result<Vec<u8>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let end = offset.checked_add(count - 1).context("Range overflow")?;
+    let mut response = file.get(Some(&format!("bytes={offset}-{end}")))?;
+    let status = response.status().as_u16();
+    if status == 416 {
+        bail!("The requested byte range is not satisfiable");
+    }
+    if status == 206 {
+        let mut data = Vec::with_capacity(count as usize);
+        response.take(count + 1).read_to_end(&mut data)?;
+        ensure!(data.len() as u64 == count, "Range size mismatch");
+        return Ok(data);
+    }
+    // HTTP 200: either the server already sliced the body, or it sent the
+    // whole file from offset 0.
+    if response.content_length() == Some(count) {
+        let mut data = Vec::with_capacity(count as usize);
+        response.take(count + 1).read_to_end(&mut data)?;
+        ensure!(data.len() as u64 == count, "Range size mismatch");
+        return Ok(data);
+    }
+    let mut skip = offset;
+    let mut scratch = vec![0u8; 64 * 1024];
+    while skip > 0 {
+        let want = skip.min(scratch.len() as u64) as usize;
+        let n = response.read(&mut scratch[..want])?;
+        if n == 0 {
+            bail!("Unexpected end of remote file while seeking");
+        }
+        skip -= n as u64;
+    }
+    let mut data = vec![0u8; count as usize];
+    response.read_exact(&mut data)?;
+    Ok(data)
+}
+
+fn staged_member(target: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = target.parent().context("输出路径无效")?;
+    std::fs::create_dir_all(parent)?;
+    Ok(tempfile::NamedTempFile::new_in(parent)?)
+}
+
+/// Extract selected members from a remote archive.
+///
+/// - `.tar`: headers and the needed member ranges are fetched directly over
+///   HTTP Range; no full archive download.
+/// - `.zip`, `.7z`, `.iso`, `.gz`, `.xz` and other 7-Zip-supported formats:
+///   the archive is streamed once to a local temporary file and the members
+///   are written with the bundled 7-Zip (`e -so`). 7z solid archives and
+///   stream formats cannot be fetched member-wise, so the label is honest:
+///   those need the full archive.
+pub fn extract_archive_members(
+    app_dir: &Path,
+    client: &Client,
+    repo: &Repo,
+    archive_path: &str,
+    archive_size: u64,
+    members: &[(String, std::path::PathBuf)],
+) -> Result<usize> {
+    ensure!(!members.is_empty(), "没有选择要提取的文件");
+    let ext = Path::new(archive_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for (name, target) in members {
+        ensure!(
+            member(name, false, 0).is_some_and(|e| e.path == *name && !e.is_dir),
+            "压缩包成员路径无效"
+        );
+        ensure!(
+            !target.try_exists()?,
+            "目标文件已存在：{}",
+            target.display()
+        );
+    }
+    let file = RemoteFile::new(client, repo, archive_path)?;
+    let mut extracted = 0usize;
+    if ext == "tar" {
+        let offsets: BTreeMap<_, _> =
+            tar_index(archive_size, |offset| read_range(&file, offset, 512))?
+                .into_iter()
+                .filter(|(e, _)| !e.is_dir)
+                .map(|(e, offset)| (e.path, (offset, e.size)))
+                .collect();
+        for (name, target) in members {
+            let &(offset, len) = offsets
+                .get(name)
+                .with_context(|| format!("TAR member not found: {name}"))?;
+            let mut out = staged_member(target)?;
+            let mut done = 0u64;
+            while done < len {
+                let chunk = (len - done).min(8 * 1024 * 1024);
+                let data = read_range_tolerant(&file, offset + done, chunk, archive_size)?;
+                out.write_all(&data)?;
+                done += chunk;
+            }
+            out.flush()?;
+            out.persist_noclobber(target)?;
+            extracted += 1;
+        }
+        return Ok(extracted);
+    }
+    // Other formats: stream once into a temporary file with the original
+    // extension so 7-Zip recognises it.
+    let mut temp = tempfile::Builder::new()
+        .suffix(&format!(".{}", if ext.is_empty() { "bin" } else { &ext }))
+        .tempfile()?;
+    {
+        let mut response = file.get(None)?;
+        let written = std::io::copy(&mut response, temp.as_file_mut())?;
+        ensure!(
+            archive_size == 0 || written == archive_size,
+            "Archive download size mismatch ({written} != {archive_size})"
+        );
+        temp.as_file_mut().flush()?;
+    }
+    // Close the write handle before handing the path to 7-Zip.
+    let temp = temp.into_temp_path();
+    let seven = app_dir.join("embedded-tools").join(SEVEN);
+    for (member, target) in members {
+        let out = staged_member(target)?;
+        let mut cmd = hidden(&seven);
+        cmd.args(["e", "-so", "-y", "-p-", "-spd", "--"]).arg(&temp);
+        if ext != "gz" && ext != "xz" {
+            cmd.arg(member);
+        }
+        let output = cmd
+            .stdout(Stdio::from(out.as_file().try_clone()?))
+            .stderr(Stdio::piped())
+            .output()
+            .context("无法启动 7-Zip")?;
+        ensure!(
+            output.status.success(),
+            "7-Zip 提取失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(240)
+                .collect::<String>()
+        );
+        out.persist_noclobber(target)?;
+        extracted += 1;
+    }
+    Ok(extracted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,9 +372,28 @@ mod tests {
     }
 
     #[test]
+    fn extraction_never_overwrites_existing_local_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("keep");
+        std::fs::write(&dest, b"original")?;
+        let repo = Repo::new("u/test", "dataset");
+        let result = extract_archive_members(
+            dir.path(),
+            &Client::public(),
+            &repo,
+            "test/a.tar",
+            512,
+            &[("x".into(), dest.clone())],
+        );
+        assert!(result.unwrap_err().to_string().contains("已存在"));
+        assert_eq!(std::fs::read(dest)?, b"original");
+        Ok(())
+    }
+
+    #[test]
     fn tar_skips_payload() -> Result<()> {
         let mut offsets = vec![];
-        let values = tar_listing(2048, |offset| {
+        let values = tar_index(2048, |offset| {
             offsets.push(offset);
             let mut block = vec![0; 512];
             if offset == 0 {
@@ -241,7 +406,8 @@ mod tests {
             Ok(block)
         })?;
         assert_eq!(offsets, [0, 1536]);
-        assert_eq!(values[0].size, 513);
+        assert_eq!(values[0].0.size, 513);
+        assert_eq!(values[0].1, 512);
         Ok(())
     }
 }

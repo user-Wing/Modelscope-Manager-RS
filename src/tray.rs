@@ -116,6 +116,16 @@ impl Tray {
         self.prompt.is_some()
     }
 
+    #[cfg(windows)]
+    pub(super) fn start_background(&mut self, w: &Window) {
+        match native::Icon::install(w) {
+            Ok(icon) => self.icon = Some(icon),
+            Err(_) => {
+                native::auxiliary(w, true);
+            }
+        }
+    }
+
     fn hide(&mut self, w: &Window, menu: Menu, cx: &mut Cx) -> Result<()> {
         if self.icon.is_none() {
             self.icon = Some(native::Icon::install(w)?);

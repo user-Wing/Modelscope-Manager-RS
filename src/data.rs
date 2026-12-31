@@ -289,7 +289,7 @@ impl ExternalPlayer {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default = "default_settings")]
 pub struct Settings {
     pub download: PathBuf,
     // 旧便携版只保存这个默认路径。新列表另存，选择默认项不改变列表顺序。
@@ -324,7 +324,37 @@ pub struct Settings {
     pub segments: [u32; 3],
     pub limits: [u32; 2],
     pub conflict: usize,
+    pub trash_enabled: bool,
+    pub trash_root: String,
+    pub webui_enabled: bool,
+    pub webui_port: u16,
 }
+
+fn default_settings() -> Settings {
+    Settings {
+        trash_enabled: true,
+        webui_enabled: true,
+        trash_root: default_trash_root(),
+        webui_port: default_webui_port(),
+        ..Default::default()
+    }
+}
+
+fn default_trash_root() -> String {
+    crate::insight::DEFAULT_TRASH_ROOT.into()
+}
+
+fn default_webui_port() -> u16 {
+    9871
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartFolder {
+    pub name: String,
+    pub query: String,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -332,12 +362,15 @@ pub struct Config {
     pub mounts: Vec<Mount>,
     pub active: String,
     pub skin: String,
+    #[serde(default = "default_settings")]
     pub settings: Settings,
     pub tags: HashMap<String, String>,
     pub backups: Vec<Backup>,
     pub dav_password: String,
     pub mappings: Vec<manager_integrations::DavMapping>,
     pub image_target: Option<Mount>,
+    /// Saved searches shown on the search page as smart folders.
+    pub smart: Vec<SmartFolder>,
 }
 impl Config {
     pub fn client(&self, id: &str) -> Result<Client> {
@@ -361,7 +394,10 @@ impl Config {
         let mut c: Self = if p.exists() {
             serde_json::from_slice(&fs::read(p)?)?
         } else {
-            Default::default()
+            Self {
+                settings: default_settings(),
+                ..Default::default()
+            }
         };
         let s = &mut c.settings;
         s.normalize_players();
@@ -400,6 +436,12 @@ impl Config {
         }
         if s.dav_port == 0 {
             s.dav_port = 9867
+        }
+        if s.trash_root.trim().is_empty() {
+            s.trash_root = default_trash_root();
+        }
+        if s.webui_port == 0 {
+            s.webui_port = default_webui_port();
         }
         if c.skin.is_empty() || c.skin == "current" {
             c.skin = if data.join("skin/current/skin.ini").is_file() {

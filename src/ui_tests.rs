@@ -2,6 +2,7 @@
 #![cfg(debug_assertions)]
 
 use super::{Config, FileEntry, Manager, Mount, Queue};
+use crate::insight;
 use gpui_kit::{
     AppContext, Entity, Focusable, Modifiers, TestAppContext, VisualTestContext, base::Root, px,
     size, test::TestWindowExt,
@@ -71,6 +72,238 @@ pub(crate) fn click(ui: &mut VisualTestContext, selector: &'static str) {
     ui.simulate_mouse_move(bounds.center(), None, Modifiers::none());
     ui.simulate_click(bounds.center(), Modifiers::none());
     ui.update(|window, cx| window.render_frame(cx));
+}
+
+#[gpui_kit::test]
+fn history_lists_can_drag_and_filter_without_changing_restore_target(cx: &mut TestAppContext) {
+    with_explorer(cx, |ui, manager| {
+        ui.update(|w, cx| {
+            manager.update(cx, |s, cx| {
+                s.history.key = s.current.as_ref().unwrap().key();
+                s.history.snapshots = (0..100)
+                    .map(|i| insight::Snapshot {
+                        id: i,
+                        name: format!("snapshot-{i}"),
+                        note: if i == 85 {
+                            "测试Model".into()
+                        } else {
+                            String::new()
+                        },
+                        revision: format!("{i:040x}"),
+                        ..Default::default()
+                    })
+                    .collect();
+                s.history.browse_rev = "b".repeat(40);
+                s.history.browse_files = (0..2_000)
+                    .map(|i| FileEntry {
+                        path: format!("root/目录/Model-{i}.txt"),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+                s.filter_history(cx);
+                s.page = 8;
+                cx.notify();
+            });
+            w.render_frame(cx);
+        });
+        for selector in ["history-left-list", "history-right-list"] {
+            let bounds = ui
+                .debug_bounds(selector)
+                .expect("missing history scroll area");
+            let start = gpui_kit::point(bounds.right() - px(5.), bounds.top() + px(9.));
+            let end = gpui_kit::point(start.x, bounds.bottom() - px(8.));
+            let button = gpui_kit::MouseButton::Left;
+            ui.simulate_mouse_move(start, None, Modifiers::none());
+            ui.simulate_mouse_down(start, button, Modifiers::none());
+            ui.simulate_mouse_move(end, Some(button), Modifiers::none());
+            ui.simulate_mouse_up(end, button, Modifiers::none());
+            ui.update(|w, cx| w.render_frame(cx));
+        }
+        ui.update(|w, cx| {
+            use gpui_kit::component::scroll::ScrollbarHandle;
+            let s = manager.read(cx);
+            assert!(
+                s.history.side_scroll.offset().y < -px(100.),
+                "bookmarks did not scroll"
+            );
+            assert!(
+                s.history.file_scroll.offset().y < -px(500.),
+                "files did not scroll"
+            );
+            s.history_query
+                .clone()
+                .update(cx, |i, cx| i.replace_all("测试model", w, cx));
+            manager
+                .read(cx)
+                .history_path
+                .clone()
+                .update(cx, |i, cx| i.replace_all("目录/model-1801.TXT", w, cx));
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| w.render_frame(cx));
+        assert!(ui.debug_bounds("snap-open-85").is_some());
+        assert!(ui.debug_bounds("snap-open-84").is_none());
+        click(ui, "history-restore-1801");
+        ui.update(|_, cx| {
+            let s = manager.read(cx);
+            assert_eq!(s.history.file_hits.as_deref(), Some(&[1801][..]));
+            let (_, _, revision, path) = s.pending_restore.as_ref().unwrap();
+            assert_eq!(path, "root/目录/Model-1801.txt");
+            assert_eq!(*revision, "b".repeat(40));
+        });
+    })
+}
+
+#[gpui_kit::test]
+fn history_cache_is_bound_to_commit_and_mount_and_late_requests_are_discarded(
+    cx: &mut TestAppContext,
+) {
+    with_explorer(cx, |ui, manager| {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let store = |s: &Manager, rev: &str| {
+            let m = s.current.as_ref().unwrap();
+            let files = [
+                FileEntry {
+                    path: "other/invisible".into(),
+                    ..Default::default()
+                },
+                FileEntry {
+                    path: "root/folder".into(),
+                    is_dir: true,
+                    ..Default::default()
+                },
+                FileEntry {
+                    path: format!("root/{rev}"),
+                    sha256: "c".repeat(64),
+                    ..Default::default()
+                },
+            ];
+            super::store_index(&s.data, std::slice::from_ref(m), &files, Some(rev)).unwrap();
+        };
+        ui.update(|_, cx| {
+            manager.update(cx, |s, cx| {
+                s.history.key = s.current.as_ref().unwrap().key();
+                store(s, &a);
+                s.history_browse(b.clone(), cx);
+                s.history_browse(a.clone(), cx);
+            })
+        });
+        ui.run_until_parked();
+        let original = ui.update(|_, cx| {
+            manager.update(cx, |s, cx| {
+                assert!(!s.history.browse_failed);
+                assert_eq!(s.history.browse_files.len(), 1);
+                assert_eq!(s.history.browse_files[0].path, format!("root/{a}"));
+                let original = s.history.browse_files.clone();
+                store(s, &b);
+                s.history_browse(b.clone(), cx);
+                original
+            })
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            manager.update(cx, |s, cx| {
+                assert_eq!(s.history.browse_files[0].path, format!("root/{b}"));
+                s.history_browse(a.clone(), cx);
+                assert!(std::sync::Arc::ptr_eq(&original, &s.history.browse_files));
+                s.history_path
+                    .update(cx, |i, cx| i.replace_all("CCCC", w, cx));
+                s.current.as_mut().unwrap().root = "other".into();
+                s.ensure_history_if_needed(cx);
+                s.history_browse(a.clone(), cx);
+            })
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let h = &manager.read(cx).history;
+            assert!(h.browse_failed);
+            assert!(h.browse_files.is_empty());
+            assert!(h.file_hits.is_none());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn history_search_covers_references_paths_and_hashes(cx: &mut TestAppContext) {
+    use super::HistoryRow;
+    with_explorer(cx, |ui, manager| {
+        ui.update(|w, cx| {
+            manager.update(cx, |s, cx| {
+                s.history.master = "a".repeat(40);
+                s.history.revisions = vec![
+                    modelscope_client::RevisionInfo {
+                        name: "master".into(),
+                        kind: "branch".into(),
+                        ..Default::default()
+                    },
+                    modelscope_client::RevisionInfo {
+                        name: "V2.1".into(),
+                        kind: "tag".into(),
+                        ..Default::default()
+                    },
+                ];
+                s.history.commits = vec![modelscope_client::CommitInfo {
+                    id: "b".repeat(40),
+                    subject: "Fix".into(),
+                    paths: vec!["目录/测试.png".into()],
+                    ..Default::default()
+                }];
+                s.history.browse_files = vec![FileEntry {
+                    path: "x".into(),
+                    sha256: "C".repeat(64),
+                    ..Default::default()
+                }]
+                .into();
+                s.history_path
+                    .update(cx, |i, cx| i.replace_all("ccc", w, cx));
+            })
+        });
+        for (q, expected) in [
+            ("AAA", 0),
+            ("v2.1", 1),
+            ("测试", 2),
+            ("fix", 2),
+            ("BBB", 2),
+            ("none", 3),
+        ] {
+            ui.update(|w, cx| {
+                manager
+                    .read(cx)
+                    .history_query
+                    .clone()
+                    .update(cx, |i, cx| i.replace_all(q, w, cx))
+            });
+            ui.run_until_parked();
+            ui.update(|_, cx| {
+                let h = &manager.read(cx).history;
+                let rows: Vec<_> = h
+                    .rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        HistoryRow::Revision(i) => Some(*i),
+                        HistoryRow::Commit(_) => Some(2),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    rows,
+                    if expected == 3 {
+                        vec![]
+                    } else {
+                        vec![expected]
+                    }
+                );
+            })
+        }
+        ui.update(|_, cx| {
+            assert_eq!(
+                manager.read(cx).history.file_hits.as_deref(),
+                Some(&[0][..])
+            )
+        });
+    });
 }
 
 #[gpui_kit::test]
@@ -641,6 +874,148 @@ fn settings_close_behavior_and_disclosures_in_both_themes(cx: &mut TestAppContex
             );
             click(ui, "toggle-segments");
             click(ui, "toggle-schedule");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn archive_extraction_validates_selection_while_browsing(cx: &mut TestAppContext) {
+    with_explorer(cx, |ui, manager| {
+        ui.update(|w, cx| {
+            manager.update(cx, |s, cx| {
+                s.archive = Some("root/data.zip".into());
+                s.selected.clear();
+                s.dispatch("archive-extract", w, cx);
+                assert_eq!(s.status, "请先选择压缩包内文件");
+                assert!(s.mount(true).is_err());
+            });
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_views_render_with_data(cx: &mut TestAppContext) {
+    with_explorer(cx, |ui, manager| {
+        ui.update(|window, cx| {
+            manager.update(cx, |s, cx| {
+                let mount = s.current.clone().unwrap();
+                let path = "root/models/v2/模型.V2.bin".to_string();
+                let file_ref = insight::FileRef {
+                    mount: mount.clone(),
+                    path: path.clone(),
+                    size: 10,
+                    sha256: "a".repeat(64),
+                    lfs: true,
+                    modified: "2026-12-20T00:00:00Z".into(),
+                };
+                let mut analytics = insight::Analytics {
+                    generated_at: 100,
+                    files: 1,
+                    dirs: 1,
+                    size: 10,
+                    lfs_files: 1,
+                    lfs_size: 10,
+                    ..Default::default()
+                };
+                analytics.repos.push(insight::RepoStat {
+                    mount_key: mount.key(),
+                    label: "fixture".into(),
+                    repo_label: "dataset / test/files".into(),
+                    repo_kind: "dataset".into(),
+                    repo_id: "test/files".into(),
+                    files: 1,
+                    size: 10,
+                    lfs_files: 1,
+                    lfs_size: 10,
+                    no_hash: 0,
+                    no_date: 0,
+                    trash_files: 0,
+                    trash_size: 0,
+                });
+                analytics.extensions.push(insight::ExtStat {
+                    ext: "bin".into(),
+                    files: 1,
+                    size: 10,
+                });
+                analytics.largest.push(file_ref.clone());
+                analytics.duplicates.push(insight::DupGroup {
+                    sha256: "a".repeat(64),
+                    size: 10,
+                    files: vec![file_ref.clone(), file_ref],
+                });
+                analytics.duplicate_files = 2;
+                analytics.duplicate_bytes = 10;
+                s.analytics = Some(analytics);
+                s.history = super::HistoryUi {
+                    key: mount.key(),
+                    master: "a".repeat(40),
+                    meta: Some(modelscope_client::RepoMeta {
+                        display_name: "Files".into(),
+                        description: "demo".into(),
+                        file_size: 10,
+                        downloads: 1,
+                        license: "MIT".into(),
+                        ..Default::default()
+                    }),
+                    revisions: vec![modelscope_client::RevisionInfo {
+                        name: "master".into(),
+                        kind: "branch".into(),
+                        ..Default::default()
+                    }],
+                    commits: vec![modelscope_client::CommitInfo {
+                        id: "b".repeat(40),
+                        timestamp: 100,
+                        subject: "init".into(),
+                        paths: vec!["x".into()],
+                    }],
+                    snapshots: vec![insight::Snapshot {
+                        id: 1,
+                        ts: 100,
+                        name: "snap".into(),
+                        revision: "b".repeat(40),
+                        note: "demo".into(),
+                        ..Default::default()
+                    }],
+                    browse_rev: "b".repeat(40),
+                    browse_files: vec![FileEntry {
+                        path,
+                        size: 10,
+                        lfs: true,
+                        ..Default::default()
+                    }]
+                    .into(),
+                    ..Default::default()
+                };
+                s.filter_history(cx);
+                s.compare.ends[1] = Some(super::compare::Location::Cloud(
+                    mount,
+                    "root/models/v2".into(),
+                ));
+                s.operations = vec![insight::OpRecord {
+                    id: 1,
+                    ts: 100,
+                    kind: "rename".into(),
+                    account: "fixture".into(),
+                    repo_kind: "dataset".into(),
+                    repo_id: "test/files".into(),
+                    title: "批量重命名 · 1 个文件".into(),
+                    file_count: 1,
+                    payload: serde_json::json!({"changes": [["a", "b"]]}).to_string(),
+                    state: 0,
+                }];
+                s.ops_loaded = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+        });
+        for page in [7, 8, 9, 10] {
+            ui.update(|_, cx| {
+                manager.update(cx, |s, cx| {
+                    s.go(page);
+                    cx.notify();
+                })
+            });
+            ui.update(|window, cx| window.render_frame(cx));
         }
     });
 }

@@ -272,34 +272,34 @@ mod tests {
             "1.0.10.7z",
             "2.0.0.7z",
             "2.0.1.7z",
-            "2.0.10.7z",
-            "2.0.2.7z",
-            "3.0.0-beta.7z",
-            "x/3.0.0.7z",
-            "3.0.0.exe",
+            "99.0.10.7z",
+            "99.0.2.7z",
+            "99.1.0-beta.7z",
+            "x/99.1.0.7z",
+            "99.1.0.exe",
         ]
         .map(|name| FileEntry {
             path: format!("ModelScope-Manager/{name}"),
             ..Default::default()
         });
         assert!(latest(entries[..2].to_vec()).is_none());
-        assert_eq!(latest(entries.to_vec()).unwrap().0, "2.0.10");
+        assert_eq!(latest(entries.to_vec()).unwrap().0, "99.0.10");
     }
 
     #[test]
     fn named_x64_release_takes_priority_over_numeric_alias() {
         let entries = [
-            "2.0.2.7z",
-            "ModelScope-Manager-2.0.2-windows-x64.7z",
-            "ModelScope-Manager-2.2.1-windows-arm64.7z",
-            "ModelScope-Manager-3.0.0.7z",
+            "99.0.2.7z",
+            "ModelScope-Manager-99.0.2-windows-x64.7z",
+            "ModelScope-Manager-99.2.1-windows-arm64.7z",
+            "ModelScope-Manager-99.0.3.7z",
         ]
         .map(|name| FileEntry {
             path: format!("ModelScope-Manager/{name}"),
             ..Default::default()
         });
         let (version, entry) = latest(entries.to_vec()).unwrap();
-        assert_eq!(version, "2.0.2");
+        assert_eq!(version, "99.0.2");
         assert!(entry.path.ends_with("-windows-x64.7z"));
     }
 

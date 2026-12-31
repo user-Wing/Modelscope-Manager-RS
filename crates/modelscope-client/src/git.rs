@@ -3,6 +3,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
+    collections::HashMap,
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
@@ -100,6 +101,84 @@ fn actions(files: &[(&FileEntry, String)], move_source: bool) -> Vec<Value> {
 }
 
 impl Client {
+    /// Change a batch of leaf paths together, including across directories.
+    pub fn change_files(
+        &self,
+        repo: &Repo,
+        changes: &[(String, String)],
+        move_source: bool,
+    ) -> Result<()> {
+        self.change_files_at(repo, changes, move_source, None)
+    }
+
+    /// A caller acting on an earlier snapshot can require that exact parent.
+    pub fn change_files_at(
+        &self,
+        repo: &Repo,
+        changes: &[(String, String)],
+        move_source: bool,
+        expected_master: Option<&str>,
+    ) -> Result<()> {
+        self.require_auth()?;
+        repo.segment()?;
+        ensure!(!changes.is_empty(), "没有需要变更的文件");
+        let mut sources = HashSet::new();
+        let mut targets = HashSet::new();
+        for (src, dst) in changes {
+            check_path(src)?;
+            check_path(dst)?;
+            ensure!(sources.insert(src.as_str()), "源路径重复");
+            ensure!(targets.insert(dst.as_str()), "目标路径重复");
+        }
+        for (_, dst) in changes {
+            ensure!(
+                !ancestors(dst).skip(1).any(|p| targets.contains(p)),
+                "目标路径与另一目标重叠"
+            );
+        }
+        let _guard = WRITES.lock().map_err(|_| anyhow::anyhow!("提交锁不可用"))?;
+        // A multi-commit move can leave part of a recycling operation unrecorded.
+        if expected_master.is_none() && changes.len() <= 100 {
+            let listing = self.list_files(repo)?;
+            let by_path: HashMap<_, _> = listing.iter().map(|e| (e.path.as_str(), e)).collect();
+            let mut files = Vec::with_capacity(changes.len());
+            for (src, dst) in changes {
+                let entry = *by_path
+                    .get(src.as_str())
+                    .with_context(|| format!("源文件不存在：{src}"))?;
+                ensure!(!entry.is_dir, "只能变更文件路径：{src}");
+                ensure!(!by_path.contains_key(dst.as_str()), "目标已存在：{dst}");
+                ensure!(
+                    ancestors(dst)
+                        .skip(1)
+                        .all(|p| by_path.get(p).is_none_or(|e| e.is_dir)),
+                    "目标的上级路径是文件"
+                );
+                files.push((entry, dst.clone()));
+            }
+            if files.iter().all(|(e, _)| {
+                e.lfs && e.sha256.len() == 64 && e.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                let message = if move_source {
+                    "Move files via ModelScope Manager"
+                } else {
+                    "Copy files via ModelScope Manager"
+                };
+                return self.commit(repo, message, &actions(&files, move_source));
+            }
+        }
+        let (git, url) = self.git_remote(repo)?;
+        git.change_pairs(&url, changes, move_source, expected_master)
+    }
+
+    /// Delete only from the exact branch tip whose contents were copied.
+    pub(super) fn delete_at(&self, repo: &Repo, paths: &[String], revision: &str) -> Result<()> {
+        self.require_auth()?;
+        let _guard = WRITES.lock().map_err(|_| anyhow::anyhow!("提交锁不可用"))?;
+        let (git, url) = self.git_remote(repo)?;
+        git.delete_at(&url, paths, revision)
+    }
+
     /// Same repository only. Both names are full relative paths, not parent folders.
     pub fn copy_or_move(
         &self,
@@ -183,18 +262,17 @@ impl Client {
 
     /// Authenticate independently for each account, including anonymous mounts.
     pub fn master_revision(&self, repo: &Repo) -> Result<String> {
+        self.resolve_reference(repo, "refs/heads/master")
+    }
+
+    /// Pin a branch or a tag before browsing or restoring from it.
+    pub fn resolve_reference(&self, repo: &Repo, reference: &str) -> Result<String> {
+        ensure!(
+            reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"),
+            "无效的分支或标签"
+        );
         let (_, refs) = self.git_refs(repo)?;
-        let mark = b" refs/heads/master";
-        let line = refs
-            .split(|b| *b == b'\n')
-            .find_map(|line| {
-                let line = line.split(|b| *b == 0).next()?;
-                let prefix = line.strip_suffix(mark)?;
-                let hash = prefix.get(prefix.len().checked_sub(40)?..)?;
-                hash.iter().all(u8::is_ascii_hexdigit).then_some(hash)
-            })
-            .context("未获取 master 提交 ID")?;
-        Ok(std::str::from_utf8(line)?.to_owned())
+        ref_target(&refs, reference)
     }
 
     fn git_remote(&self, repo: &Repo) -> Result<(Git<'_>, String)> {
@@ -225,6 +303,35 @@ impl Client {
         }
         git.commit_dates()
     }
+
+    /// Recent first-parent commits, fetched with a blob filter so no file bodies are downloaded.
+    pub fn commits(&self, repo: &Repo, limit: usize) -> Result<Vec<CommitInfo>> {
+        let (git, url) = self.git_remote(repo)?;
+        // Keep the oldest displayed commit's parent so --name-only computes a real diff.
+        git.fetch(&url, limit.clamp(1, 200) + 1)?;
+        git.history(limit)
+    }
+}
+
+fn ref_target(refs: &[u8], reference: &str) -> Result<String> {
+    let find = |name: &str| {
+        let mark = format!(" {name}");
+        refs.split(|b| *b == b'\n').find_map(|line| {
+            let prefix = line
+                .split(|b| *b == 0)
+                .next()?
+                .strip_suffix(mark.as_bytes())?;
+            let hash = prefix.get(prefix.len().checked_sub(40)?..)?;
+            hash.iter().all(u8::is_ascii_hexdigit).then_some(hash)
+        })
+    };
+    let hash = if reference.starts_with("refs/tags/") {
+        find(&format!("{reference}^{{}}")).or_else(|| find(reference))
+    } else {
+        find(reference)
+    }
+    .context("未获取分支或标签的提交 ID")?;
+    Ok(std::str::from_utf8(hash)?.to_owned())
 }
 
 fn supports_filter(advertisement: &[u8]) -> bool {
@@ -432,6 +539,60 @@ impl<'a> Git<'a> {
         Ok(dates)
     }
 
+    /// First-parent history in the already fetched shallow range. Records are
+    /// separated by ASCII RS so commit subjects may contain any punctuation.
+    fn history(&self, limit: usize) -> Result<Vec<CommitInfo>> {
+        let count = limit.clamp(1, 200).to_string();
+        let log = self.run(
+            &[
+                "log",
+                "--first-parent",
+                "--no-renames",
+                "-n",
+                &count,
+                "--format=%x1e%H%x1f%ct%x1f%s",
+                "--name-only",
+                "-z",
+                "FETCH_HEAD",
+            ],
+            b"",
+        )?;
+        let text = String::from_utf8_lossy(&log);
+        let mut commits = Vec::new();
+        for record in text.split('\x1e') {
+            let record = record.trim_start_matches('\n');
+            if record.is_empty() {
+                continue;
+            }
+            let mut lines = record.split('\0');
+            let Some(meta) = lines.next() else {
+                continue;
+            };
+            let mut fields = meta.split('\x1f');
+            let id = fields.next().unwrap_or_default().trim().to_owned();
+            if id.len() != 40 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let timestamp = fields
+                .next()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_default();
+            let subject = fields.next().unwrap_or_default().trim().to_owned();
+            let paths = lines
+                .map(|p| p.trim_start_matches('\n'))
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect();
+            commits.push(CommitInfo {
+                id,
+                timestamp,
+                subject,
+                paths,
+            });
+        }
+        Ok(commits)
+    }
+
     fn change(
         &self,
         url: &str,
@@ -461,15 +622,76 @@ impl<'a> Git<'a> {
                 write!(update, "0 {}\t{}\0", "0".repeat(40), entry.path)?;
             }
         }
-        self.run(&["read-tree", &parent], b"")?;
-        self.run(&["update-index", "-z", "--index-info"], &update)?;
-        let tree = self.oid(&["write-tree", "--missing-ok"])?;
         let action = if move_source { "Move" } else { "Copy" };
+        self.commit_update(url, &parent, &update, action)
+    }
+
+    fn change_pairs(
+        &self,
+        url: &str,
+        changes: &[(String, String)],
+        move_source: bool,
+        expected_master: Option<&str>,
+    ) -> Result<()> {
+        self.fetch(url, 1)?;
+        let parent = self.oid(&["rev-parse", "FETCH_HEAD"])?;
+        ensure!(
+            expected_master.is_none_or(|id| id == parent),
+            "仓库已变化，请刷新后重试"
+        );
+        let targets: HashSet<_> = changes.iter().map(|(_, dst)| dst.as_str()).collect();
+        let parents: HashSet<_> = targets
+            .iter()
+            .flat_map(|dst| ancestors(dst).skip(1))
+            .collect();
+        let listing = self.run(&["ls-tree", "-r", "-z", &parent], b"")?;
+        let wanted: HashMap<&str, &str> = changes
+            .iter()
+            .map(|(src, dst)| (src.as_str(), dst.as_str()))
+            .collect();
+        let mut update = Vec::new();
+        let mut found = 0usize;
+        for record in std::str::from_utf8(&listing)?.split_terminator('\0') {
+            let (object, path) = record.split_once('\t').context("无效 Git 树")?;
+            ensure!(
+                !ancestors(path).any(|p| targets.contains(p)) && !parents.contains(path),
+                "目标路径冲突：{path}"
+            );
+            if let Some(dst) = wanted.get(path) {
+                ensure!(object.contains(" blob "), "不支持变更子模块");
+                write!(update, "{object}\t{dst}\0")?;
+                if move_source {
+                    write!(update, "0 {}\t{path}\0", "0".repeat(40))?;
+                }
+                found += 1;
+            }
+        }
+        ensure!(found == changes.len(), "源文件已变化，请刷新后重试");
+        let action = if move_source { "Move" } else { "Copy" };
+        self.commit_update(url, &parent, &update, action)
+    }
+
+    fn delete_at(&self, url: &str, paths: &[String], revision: &str) -> Result<()> {
+        self.fetch(url, 1)?;
+        let parent = self.oid(&["rev-parse", "FETCH_HEAD"])?;
+        ensure!(parent == revision, "复制期间源仓库已变化，已保留源文件");
+        let mut update = Vec::new();
+        for path in paths {
+            check_path(path)?;
+            write!(update, "0 {}\t{path}\0", "0".repeat(40))?;
+        }
+        self.commit_update(url, &parent, &update, "Move")
+    }
+
+    fn commit_update(&self, url: &str, parent: &str, update: &[u8], action: &str) -> Result<()> {
+        self.run(&["read-tree", parent], b"")?;
+        self.run(&["update-index", "-z", "--index-info"], update)?;
+        let tree = self.oid(&["write-tree", "--missing-ok"])?;
         let commit = self.oid(&[
             "commit-tree",
             &tree,
             "-p",
-            &parent,
+            parent,
             "-m",
             &format!("{action} via ModelScope Manager"),
         ])?;
@@ -531,6 +753,24 @@ mod tests {
             path: path.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn revision_targets_use_the_exact_ref_and_peel_annotated_tags() {
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        let refs = format!(
+            "0050{first} refs/heads/master\0filter\n0050{first} refs/tags/发布\n0050{second} refs/tags/发布^{{}}\n"
+        );
+        assert_eq!(
+            ref_target(refs.as_bytes(), "refs/heads/master").unwrap(),
+            first
+        );
+        assert_eq!(
+            ref_target(refs.as_bytes(), "refs/tags/发布").unwrap(),
+            second
+        );
+        assert!(ref_target(refs.as_bytes(), "refs/heads/aster").is_err());
     }
 
     #[test]
@@ -633,6 +873,8 @@ mod tests {
         shallow.fetch(url.as_str(), 2)?;
         let dates = shallow.commit_dates()?;
         assert!(dates.contains_key("renamed.txt"));
+        let history = shallow.history(1)?;
+        assert_eq!(history[0].paths, ["renamed.txt", "副本/foo.txt"]);
         assert!(
             !dates.contains_key("a/foo.txt"),
             "a shallow boundary has no reliable file timestamps"
@@ -643,6 +885,26 @@ mod tests {
         assert_eq!(remote.oid(&["rev-parse", "HEAD:renamed.txt"])?, hash);
 
         let head = remote.oid(&["rev-parse", "HEAD"])?;
+        let source = "a/foo.txt".to_string();
+        let stale = Git::init(None)?;
+        assert!(
+            stale
+                .delete_at(url.as_str(), std::slice::from_ref(&source), &parent)
+                .is_err()
+        );
+        for dest in ["renamed.txt", "renamed.txt/child", "a"] {
+            let git = Git::init(None)?;
+            assert!(
+                git.change_pairs(
+                    url.as_str(),
+                    &[(source.clone(), dest.into())],
+                    true,
+                    Some(&head)
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(remote.oid(&["rev-parse", "HEAD"])?, head);
         let files = [file("a/foo.txt"), file("renamed.txt")];
         let paths = [
             ("a".into(), "dest/copied".into()),

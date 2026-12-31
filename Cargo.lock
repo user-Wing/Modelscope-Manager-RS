@@ -4440,7 +4440,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "manager-integrations"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4457,12 +4457,13 @@ dependencies = [
  "tempfile",
  "time",
  "tiny_http",
+ "uuid",
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "manager-transfers"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "fs2",
@@ -4613,7 +4614,7 @@ dependencies = [
 
 [[package]]
 name = "modelscope-client"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4623,15 +4624,17 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "time",
+ "tiny_http",
 ]
 
 [[package]]
 name = "modelscope-manager"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "dunce",
  "embed-resource",
  "gpui-kit",
  "image",
@@ -4649,8 +4652,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "similar",
  "tempfile",
  "time",
+ "tiny_http",
  "url",
  "uuid",
  "windows 0.62.2",

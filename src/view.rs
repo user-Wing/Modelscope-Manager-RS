@@ -232,7 +232,7 @@ pub(super) fn ico(name: &'static str, size: f32, color: u32) -> Svg {
 pub(super) fn strong(s: impl Into<String>, size: f32, color: u32) -> Div {
     txt(s, size, color).font_weight(FontWeight::SEMIBOLD)
 }
-fn file_icon(f: &FileEntry, p: Palette) -> (&'static str, u32) {
+pub(super) fn file_icon(f: &FileEntry, p: Palette) -> (&'static str, u32) {
     let dark = p.dark;
     match file_type(f) {
         "folder" => ("folder-closed", if dark { 0xffbc51 } else { 0x875507 }),
@@ -244,13 +244,17 @@ fn file_icon(f: &FileEntry, p: Palette) -> (&'static str, u32) {
         _ => ("file", p.muted),
     }
 }
-const SECTIONS: [(i32, &str, &str, &str); 8] = [
+const SECTIONS: [(i32, &str, &str, &str); 12] = [
     (1, "资源管理", "Files", "folders"),
     (2, "资源搜索", "Search", "search"),
     (3, "传输列表", "Transfers", "arrow-down-up"),
     (4, "备份文件夹", "Backups", "folder-sync"),
     (5, "图床", "Images", "image"),
     (6, "WebDAV 映射", "WebDAV", "network"),
+    (7, "存储分析", "Storage", "chart-pie"),
+    (8, "版本与快照", "History", "clock"),
+    (9, "目录比较", "Compare", "git-compare"),
+    (10, "操作与回收站", "Operations", "trash"),
     (0, "设置", "Settings", "settings-2"),
     (-1, "关于", "About", "info"),
 ];
@@ -377,6 +381,15 @@ impl Manager {
         } else {
             p.panel
         };
+        let icon_color = if primary {
+            fg
+        } else if id == "delete" {
+            p.fg
+        } else if fg == p.red {
+            p.red
+        } else {
+            p.muted
+        };
         row()
             .id(id)
             .debug_selector(|| id.into())
@@ -396,19 +409,7 @@ impl Manager {
                     e.bg(rgb(p.hover)).border_color(rgb(p.accent))
                 }
             })
-            .when(!icon.is_empty(), |e| {
-                e.child(ico(
-                    icon,
-                    15.,
-                    if primary {
-                        fg
-                    } else if fg == p.red {
-                        p.red
-                    } else {
-                        p.muted
-                    },
-                ))
-            })
+            .when(!icon.is_empty(), |e| e.child(ico(icon, 15., icon_color)))
             .when(!label.is_empty(), |e| e.child(txt(label, 13., fg)))
             .on_click(cx.listener(move |s, _, w, cx| s.dispatch(id, w, cx)))
     }
@@ -441,7 +442,7 @@ impl Manager {
             )
             .replace("[AUTH]", if system::is_admin() { "admin" } else { "user" })
     }
-    fn rail(&self, cx: &Cx) -> Div {
+    fn rail(&self, cx: &Cx) -> Stateful<Div> {
         let p = self.pal(cx);
         let closed = self.c.settings.rail_collapsed;
         let tip = i18n::tr(
@@ -453,6 +454,8 @@ impl Manager {
             .into(),
         );
         let mut rail = col()
+            .id("rail-scroll")
+            .overflow_y_scroll()
             .w(px(if closed { 62. } else { 183. }))
             .flex_none()
             .h_full()
@@ -631,6 +634,14 @@ impl Manager {
                 .child(self.btn("添加账户", "plus", "token", true, cx)),
             4 => h.child(self.btn("新建备份", "plus", "new-backup", true, cx)),
             0 => h.child(self.btn("导入旧版数据", "import", "legacy", false, cx)),
+            7 => h.child(self.btn("重新分析", "refresh-cw", "analytics-refresh", false, cx)),
+            8 => h
+                .child(self.btn("刷新历史", "refresh-cw", "history-refresh", false, cx))
+                .child(self.btn("新建快照", "camera", "snapshot-new", true, cx)),
+            9 => h
+                .child(self.btn("交换两侧", "arrow-left-right", "cmp-swap", false, cx))
+                .child(self.btn("重新比较", "refresh-cw", "cmp-refresh", true, cx)),
+            10 => h.child(self.btn("刷新记录", "refresh-cw", "operations-refresh", false, cx)),
             _ => h,
         }
     }
@@ -1247,7 +1258,8 @@ impl Manager {
                     ("复制到…", "copy", "copy"),
                     ("移动到…", "folder-input", "move"),
                     ("重命名", "pencil", "rename"),
-                    ("删除", "trash-2", "delete"),
+                    ("批量重命名", "pencil", "batch-rename"),
+                    ("删除", "trash", "delete"),
                 ] {
                     bottom = bottom.child(self.btn(l, i, a, false, cx).when(a == "rename", |e| {
                         e.tooltip(|w, cx| {
@@ -1258,41 +1270,16 @@ impl Manager {
             }
             bottom = bottom.child(self.btn("标签", "tag", "tags", false, cx))
         }
+        if !self.selected.is_empty() && self.archive.is_some() {
+            bottom = bottom.child(self.btn("提取到…", "folder-down", "archive-extract", true, cx));
+        }
         base.child(main.child(list).child(bottom))
     }
     fn context_popup(&self, point: Point<Pixels>, w: &Window, cx: &Cx) -> impl IntoElement {
         let p = self.pal(cx);
         let can_write = self.current.as_ref().is_some_and(|m| !m.public());
         let choose_player = self.can_choose_player();
-        let mut menu = col()
-            .id("popup")
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .absolute()
-            .left(point.x.min(w.viewport_size().width - px(254.)))
-            .top(
-                point
-                    .y
-                    .min(
-                        w.viewport_size().height
-                            - px(if self.selected.is_empty() {
-                                55.
-                            } else if choose_player {
-                                470.
-                            } else {
-                                438.
-                            }),
-                    )
-                    .max(px(4.)),
-            )
-            .w(px(246.))
-            .p_1()
-            .bg(rgb(p.panel))
-            .border_1()
-            .border_color(rgb(p.line))
-            .rounded_lg()
-            .shadow_lg();
-        for (l, i, a) in [
+        let entries: Vec<(&str, &str, &str)> = [
             ("打开", "folder-open", "open"),
             ("下载", "download", "download"),
             ("下载到…", "folder-down", "download-as"),
@@ -1305,23 +1292,68 @@ impl Manager {
             ("复制到…", "copy", "copy"),
             ("移动到…", "folder-input", "move"),
             ("重命名（区分大小写）", "pencil", "rename"),
-            ("删除", "trash-2", "delete"),
-        ] {
-            if self.selected.is_empty() && a != "clipboard-paste" {
-                continue;
+            ("批量重命名", "pencil", "batch-rename"),
+            ("删除", "trash", "delete"),
+        ]
+        .into_iter()
+        .filter(|(_, _, a)| {
+            if self.selected.is_empty() && *a != "clipboard-paste" {
+                return false;
             }
             if !can_write
                 && matches!(
-                    a,
-                    "copy" | "move" | "rename" | "delete" | "clipboard-cut" | "clipboard-paste"
+                    *a,
+                    "copy"
+                        | "move"
+                        | "rename"
+                        | "batch-rename"
+                        | "delete"
+                        | "clipboard-cut"
+                        | "clipboard-paste"
                 )
             {
-                continue;
+                return false;
             }
-            if self.archive.is_some() && !matches!(a, "open" | "details") {
-                continue;
+            if self.archive.is_some() && !matches!(*a, "open" | "details") {
+                return false;
             }
+            true
+        })
+        .collect();
+        // Estimate the rendered height before placing the menu: right-clicking
+        // the last rows must open the whole list above or inside a scroll view,
+        // never beyond the window's clipped content area.
+        let picker_extra = if choose_player && !self.selected.is_empty() {
+            36.
+        } else {
+            0.
+        };
+        let menu_height = entries.len() as f32 * 32. + 10. + picker_extra;
+        let viewport = w.viewport_size();
+        let max_height = (viewport.height - px(8.)).max(px(240.));
+        let top = point
+            .y
+            .min(viewport.height - px(menu_height) - px(6.))
+            .max(px(4.));
+        let mut menu = col()
+            .id("popup")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .absolute()
+            .left(point.x.min(viewport.width - px(254.)).max(px(4.)))
+            .top(top)
+            .w(px(246.))
+            .max_h(max_height)
+            .overflow_y_scroll()
+            .p_1()
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.line))
+            .rounded_lg()
+            .shadow_lg();
+        for (l, i, a) in entries {
             let color = if a == "delete" { p.red } else { p.fg };
+            let icon_color = if a == "delete" { p.fg } else { color };
             let key = match a {
                 "clipboard-copy" => "Ctrl+C",
                 "clipboard-cut" => "Ctrl+X",
@@ -1342,7 +1374,7 @@ impl Manager {
                     .h(px(32.))
                     .cursor_pointer()
                     .hover(move |d| d.bg(rgb(p.hover)))
-                    .child(ico(i, 15., color))
+                    .child(ico(i, 15., icon_color))
                     .child(txt(i18n::tr(l.into()), 13., color))
                     .child(spacer())
                     .child(txt(key, 11., p.muted))
@@ -1369,12 +1401,12 @@ impl Manager {
         let p = self.pal(cx);
         let info = if self.c.settings.english {
             format!(
-                "{} results   ·   Search by name, or use path:, ext:, repo:, type: and tag:",
+                "{} results   ·   name / path: / ext: / repo: / type: / tag: / size:>10GB / dm:2026-12 / storage:lfs / dup:true / hash: / depth: / child: / regex:",
                 self.hits.len()
             )
         } else {
             format!(
-                "{} 条结果   ·   默认匹配名称，可用 path:、ext:、repo:、type:、tag: 和通配符",
+                "{} 条结果   ·   默认匹配名称；支持 size:>10GB、dm:2026-12、storage:lfs、hash:、depth:、parent:、child:、dup:true、missinghash:true、empty:true、account:、regex: 组合",
                 self.hits.len()
             )
         };
@@ -1390,6 +1422,52 @@ impl Manager {
                     .child(div().flex_1().child(Input::new(&self.query))),
             )
             .child(txt(info, 12., p.muted));
+        let mut chips = row().gap_2().flex_wrap().items_center();
+        for (i, folder) in self.c.smart.iter().cloned().enumerate() {
+            chips = chips.child(
+                row()
+                    .id(("smart-chip", i))
+                    .gap_1()
+                    .h(px(27.))
+                    .px_2()
+                    .rounded_full()
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .child(
+                        txt(folder.name.clone(), 12., p.fg)
+                            .id(("smart-label", i))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.apply_smart(i, w, cx);
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        txt("×", 13., p.muted)
+                            .id(("smart-remove", i))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.remove_smart(i);
+                                cx.notify()
+                            })),
+                    ),
+            );
+        }
+        chips = chips.child(
+            row()
+                .id("smart-save")
+                .debug_selector(|| "smart-save".into())
+                .gap_1()
+                .h(px(27.))
+                .px_2()
+                .rounded_full()
+                .cursor_pointer()
+                .child(ico("plus", 13., p.accent))
+                .child(txt(i18n::tr("保存为智能文件夹".into()), 12., p.accent))
+                .on_click(cx.listener(|s, _, w, cx| s.dispatch("smart-save", w, cx))),
+        );
+        d = d.child(chips);
         let mut order = row().gap_2().h(px(30.)).flex_none();
         for (index, name) in ["名称", "大小", "类型", "仓库", "路径"]
             .into_iter()
@@ -1636,7 +1714,10 @@ impl Manager {
                     .id("form-info")
                     .text_size(px(13.))
                     .text_color(rgb(p.muted))
-                    .when(f.action == "details", |el| el.min_h_0().overflow_y_scroll())
+                    .when(
+                        matches!(f.action, "details" | "copy" | "move" | "batch-rename-apply"),
+                        |el| el.min_h_0().max_h(px(245.)).overflow_y_scroll(),
+                    )
                     .child(f.info.clone()),
             );
         let mut fields = col()
@@ -1692,6 +1773,12 @@ impl Manager {
 impl Render for Manager {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         i18n::set_english(self.c.settings.english);
+        if self.page == 8 {
+            self.ensure_history_if_needed(cx);
+        }
+        if self.page == 10 && !self.ops_loaded && !self.ops_loading {
+            self.refresh_operations();
+        }
         let p = self.pal(cx);
         let page = match self.page {
             1 => self.explorer(cx).into_any_element(),
@@ -1700,9 +1787,30 @@ impl Render for Manager {
             4 => self.backup_view(cx).into_any_element(),
             5 => self.images_view(cx).into_any_element(),
             6 => self.dav_view(cx).into_any_element(),
+            7 => self.storage_view(cx).into_any_element(),
+            8 => self.history_view(cx).into_any_element(),
+            9 => self.compare_view(cx).into_any_element(),
+            10 => self.operations_view(cx).into_any_element(),
             0 => self.settings_view(w, cx).into_any_element(),
             _ => self.about(cx).into_any_element(),
         };
+        let page_body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(page);
+        #[cfg(not(test))]
+        let page = gpui_kit::base::animation::EffectTransition::new(Duration::from_millis(230))
+            .ease(gpui_kit::base::animation::ease_out_cubic)
+            .fade(0.0, 1.0)
+            .slide_y(px(10.), px(0.))
+            .apply(page_body, ("page-transition", self.seed))
+            .into_any_element();
+        #[cfg(test)]
+        let page = page_body.into_any_element();
         let bg = self.skin.background(self.page, self.seed);
         let mut root = col()
             .id("app")
@@ -1715,7 +1823,8 @@ impl Render for Manager {
             .font_family(self.c.settings.font.clone())
             .text_size(px(self.c.settings.size as f32))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                if !s.tray.asking()
+                if s.page != 9
+                    && !s.tray.asking()
                     && s.form.is_none()
                     && let Err(e) = s.upload_paths(paths.paths().to_vec())
                 {
@@ -1756,6 +1865,15 @@ impl Render for Manager {
                 if s.form.is_some() || s.preview.is_some() {
                     return;
                 }
+                if s.page == 9 && s.focus.is_focused(w) {
+                    if let Some(id) = s.compare_shortcut(e) {
+                        cx.stop_propagation();
+                        if !e.is_held {
+                            s.dispatch(id, w, cx);
+                        }
+                    }
+                    return;
+                }
                 if s.page == 5 && ctrl && k == "v" {
                     s.dispatch("job-paste", w, cx)
                 }
@@ -1780,25 +1898,25 @@ impl Render for Manager {
                     }
                 }
             }));
-        if let Some((path, b)) = bg {
+        if let Some(b) = bg {
             root = root
                 .child(
-                    img(path)
+                    img(b.path)
                         .absolute()
                         .inset_0()
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
-                .child(div().absolute().inset_0().bg(if b > 100 {
-                    rgb(0xffffff).opacity((b - 100) as f32 / 100.)
+                .child(div().absolute().inset_0().bg(if b.brightness > 100 {
+                    rgb(0xffffff).opacity((b.brightness - 100) as f32 / 100.)
                 } else {
-                    rgb(0).opacity((100 - b) as f32 / 100.)
+                    rgb(0).opacity((100 - b.brightness) as f32 / 100.)
                 }))
                 .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgb(p.panel).opacity(if p.dark { 0.85 } else { 0.87 })),
+                    div().absolute().inset_0().bg(rgb(p.panel).opacity(
+                        ((if p.dark { 0.85 } else { 0.87 }) * (1.0 - 0.6 * b.visibility))
+                            .clamp(0.30, 0.90),
+                    )),
                 )
         }
         let status = row()
@@ -1887,8 +2005,15 @@ impl Render for Manager {
         if self.column_menu {
             root = root.child(self.column_choices(cx))
         }
+        if self.page == 9
+            && let Some(overlay) = self.compare_overlay(w, cx)
+        {
+            root = root.child(overlay);
+        }
         if let Some(at) = self.popup {
-            if matches!(self.page, 3 | 5) {
+            if self.page == 9 {
+                root = root.child(self.compare_menu(at, w, cx))
+            } else if matches!(self.page, 3 | 5) {
                 root = root.child(self.job_popup(at, w, cx))
             } else {
                 root = root.child(self.context_popup(at, w, cx))
@@ -1909,7 +2034,15 @@ impl Render for Manager {
             )
         }
         if let Some(f) = &self.form {
-            root = root.child(self.overlay(f, cx))
+            let overlay = self.overlay(f, cx);
+            #[cfg(not(test))]
+            let overlay =
+                gpui_kit::base::animation::EffectTransition::new(Duration::from_millis(150))
+                    .ease(gpui_kit::base::animation::ease_out_cubic)
+                    .fade(0.0, 1.0)
+                    .slide_y(px(8.), px(0.))
+                    .apply(overlay, SharedString::from(format!("form-{}", f.title)));
+            root = root.child(overlay)
         }
         if self.tray.asking() {
             root = root.child(self.close_overlay(cx));

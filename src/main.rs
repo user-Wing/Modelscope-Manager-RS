@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 mod actions;
 mod address;
+mod compare;
 mod data;
 #[cfg(test)]
 mod data_tests;
@@ -10,6 +12,8 @@ mod file_clipboard;
 mod i18n;
 mod images;
 mod index;
+mod insight;
+mod insight_view;
 mod preview;
 mod search;
 mod settings;
@@ -24,6 +28,7 @@ mod tray;
 mod ui_tests;
 #[cfg(windows)]
 mod update;
+mod webui;
 #[cfg(windows)]
 const PLATFORM: &str = "Windows x64";
 #[cfg(target_os = "linux")]
@@ -66,9 +71,45 @@ struct Form {
 #[derive(Clone)]
 struct Hit {
     mount: Arc<Mount>,
+    account: String,
     file: FileEntry,
     tag: String,
 }
+
+#[derive(Clone, Copy)]
+enum HistoryRow {
+    Label(&'static str),
+    Snapshot(usize),
+    Revision(usize),
+    Commit(usize),
+}
+
+#[derive(Default)]
+struct HistoryUi {
+    key: String,
+    requests: Vec<Task<()>>,
+    needs_refresh: bool,
+    snapshot_rev: String,
+    bookmarks: Option<Task<()>>,
+    loading_commits: bool,
+    loading_refs: bool,
+    master: String,
+    meta: Option<modelscope_client::RepoMeta>,
+    revisions: Vec<modelscope_client::RevisionInfo>,
+    commits: Vec<modelscope_client::CommitInfo>,
+    snapshots: Vec<insight::Snapshot>,
+    rows: Vec<HistoryRow>,
+    side_scroll: UniformListScrollHandle,
+    browse_rev: String,
+    browse_files: Arc<Vec<FileEntry>>,
+    previous: Option<(String, Arc<Vec<FileEntry>>)>,
+    browse_task: Option<Task<()>>,
+    browse_failed: bool,
+    file_scroll: UniformListScrollHandle,
+    file_hits: Option<Vec<usize>>,
+    filter_task: Option<Task<()>>,
+}
+
 struct Manager {
     app: PathBuf,
     data: PathBuf,
@@ -104,6 +145,7 @@ struct Manager {
     sort: usize,
     desc: bool,
     archive: Option<String>,
+    archive_size: u64,
     collapsed: HashSet<String>,
     search_index: Arc<Vec<Hit>>,
     search_load: Option<Task<()>>,
@@ -148,6 +190,22 @@ struct Manager {
     grid: bool,
     column_menu: bool,
     thumbs: std::collections::HashMap<String, PathBuf>,
+    analytics: Option<insight::Analytics>,
+    analytics_loading: bool,
+    history: HistoryUi,
+    history_query: Entity<InputState>,
+    history_path: Entity<InputState>,
+    compare: compare::CompareUi,
+    compare_query: Entity<InputState>,
+    folder_query: Entity<InputState>,
+    operations: Vec<insight::OpRecord>,
+    ops_loaded: bool,
+    ops_loading: bool,
+    pending_rename: Option<(Mount, Vec<(String, String)>)>,
+    pending_restore: Option<(String, modelscope_client::Repo, String, String)>,
+    pending_op: Option<i64>,
+    pending_dedup: Option<Vec<insight::DedupBatch>>,
+    webui: Option<webui::WebUi>,
 }
 impl Drop for Manager {
     fn drop(&mut self) {
@@ -179,6 +237,40 @@ impl Manager {
         let find = cx.new(|cx| InputState::new(w, cx).placeholder(i18n::tr("筛选当前目录".into())));
         let task_query = cx
             .new(|cx| InputState::new(w, cx).placeholder(i18n::tr("筛选任务、路径或仓库".into())));
+        let history_query = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(i18n::tr("搜索快照、备注、分支、标签或提交".into()))
+        });
+        let history_path = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(i18n::tr("搜索版本内的文件名、路径或 SHA-256".into()))
+        });
+        cx.subscribe(&history_query, |s, _, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.history.side_scroll = Default::default();
+                s.filter_history(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&history_path, |s, _, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.filter_history_files(cx);
+            }
+        })
+        .detach();
+        let compare_query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索相对路径"));
+        let folder_query = cx.new(|cx| InputState::new(w, cx).placeholder("筛选仓库或目录"));
+        cx.subscribe(&compare_query, |s, _, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.filter_comparison(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&folder_query, |s, _, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.filter_cloud_dirs(cx);
+            }
+        })
+        .detach();
         cx.subscribe(&query, |s, _, e, cx| {
             if matches!(e, InputEvent::Change) {
                 s.search_now(cx);
@@ -208,6 +300,11 @@ impl Manager {
         let focus = cx.focus_handle();
         focus.focus(w, cx);
         let jobs = queue.jobs();
+        let webui = if c.settings.webui_enabled {
+            webui::start(data.clone(), queue.clone(), c.settings.webui_port).ok()
+        } else {
+            None
+        };
         let mut s = Self {
             app,
             data,
@@ -243,6 +340,7 @@ impl Manager {
             sort: 0,
             desc: false,
             archive: None,
+            archive_size: 0,
             collapsed: HashSet::new(),
             search_index: Default::default(),
             search_task: None,
@@ -257,6 +355,8 @@ impl Manager {
             query,
             find,
             task_query,
+            history_query,
+            history_path,
             form: None,
             popup: None,
             focus,
@@ -287,6 +387,20 @@ impl Manager {
             grid: false,
             column_menu: false,
             thumbs: Default::default(),
+            analytics: None,
+            analytics_loading: false,
+            history: Default::default(),
+            compare: Default::default(),
+            compare_query,
+            folder_query,
+            operations: Vec::new(),
+            ops_loaded: false,
+            ops_loading: false,
+            pending_rename: None,
+            pending_restore: None,
+            pending_op: None,
+            pending_dedup: None,
+            webui,
         };
         s.theme(cx);
         s.configure().unwrap_or_else(|e| s.error(e));
@@ -499,7 +613,20 @@ impl Manager {
         }
         self.column_menu = false;
         self.editing = false;
+        if self.page == 9 {
+            self.compare.dismiss();
+        }
+        if p == 9
+            && self.compare.ends[1].is_none()
+            && self.archive.is_none()
+            && let Some(m) = self.current.clone()
+        {
+            self.compare.ends[1] = Some(compare::Location::Cloud(m, self.folder.clone()));
+        }
         self.page = p;
+        if p == 7 && self.analytics.is_none() {
+            self.refresh_analytics();
+        }
         self.seed = self.seed.wrapping_add(31);
         self.popup = None;
         self.form = None;
@@ -523,6 +650,9 @@ impl Manager {
         self.load_listing_after(m, reload, None)
     }
     fn load_listing_after(&mut self, m: Mount, reload: bool, summary: Option<(String, bool)>) {
+        if reload && self.history.key == m.key() {
+            self.history.needs_refresh = true;
+        }
         self.seq += 1;
         let seq = self.seq;
         let indexed = summary.is_some();
@@ -770,6 +900,7 @@ fn run() -> Result<()> {
         app = app.parent().unwrap().parent().unwrap().into()
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let background = cfg!(windows) && args.iter().any(|arg| arg == "--background");
     if args.first().is_some_and(|a| a == "upload") {
         return images::cli(&app, args[1..].to_vec());
     }
@@ -790,6 +921,8 @@ fn run() -> Result<()> {
             })
             .detach();
             let opts = WindowOptions {
+                show: !background,
+                focus: !background,
                 window_bounds: Some(WindowBounds::centered(
                     None,
                     cx.primary_display()
@@ -807,10 +940,21 @@ fn run() -> Result<()> {
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(opts, cx, move |w, cx| {
-                cx.new(move |cx| Manager::new(app, c, queue, w, cx))
+                cx.new(move |cx| {
+                    let manager = Manager::new(app, c, queue, w, cx);
+                    #[cfg(windows)]
+                    if background {
+                        let mut manager = manager;
+                        manager.tray.start_background(w);
+                        return manager;
+                    }
+                    manager
+                })
             })
             .detach_and_log_err(cx);
-            cx.activate(true)
+            if !background {
+                cx.activate(true)
+            }
         });
     Ok(())
 }

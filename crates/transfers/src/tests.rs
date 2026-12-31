@@ -120,6 +120,12 @@ fn image_cache_and_address() -> Result<()> {
             .starts_with("https://modelscope.cn/datasets/user/photos/resolve/master/images/")
     );
     assert!(job.direct_url().ends_with("hello%20%23.png"));
+    assert!(
+        job.clone()
+            .with_revision("old-commit")
+            .direct_url()
+            .contains("/resolve/old-commit/images/")
+    );
     Ok(())
 }
 

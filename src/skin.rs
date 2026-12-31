@@ -51,6 +51,15 @@ pub struct Skin {
     pub auto: String,
     pub accent: u32,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Backdrop {
+    pub path: PathBuf,
+    /// 20–180: values below 100 darken the wallpaper, above 100 lighten it.
+    pub brightness: i32,
+    /// 0–1: how clearly the wallpaper shows through the page tint.
+    pub visibility: f32,
+}
 fn picture(p: &Path) -> bool {
     matches!(
         p.extension()
@@ -152,24 +161,34 @@ impl Skin {
         self.refresh();
         Ok(())
     }
-    pub fn background(&self, page: i32, seed: usize) -> Option<(PathBuf, i32)> {
+    pub fn background(&self, page: i32, seed: usize) -> Option<Backdrop> {
         if self.random && !self.pictures.is_empty() {
-            return Some((
-                self.dir.join(&self.pictures[seed % self.pictures.len()].0),
-                100,
-            ));
+            return Some(Backdrop {
+                path: self.dir.join(&self.pictures[seed % self.pictures.len()].0),
+                brightness: 100,
+                visibility: 0.0,
+            });
         }
         for (name, mapping) in &self.pictures {
             for part in mapping.split(',') {
                 let mut it = part.trim().split('#');
                 if it.next().and_then(|x| x.parse::<i32>().ok()) == Some(page) {
-                    return Some((
-                        self.dir.join(name),
-                        it.next()
-                            .and_then(|s| s.parse::<i32>().ok())
-                            .unwrap_or(100)
-                            .clamp(20, 180),
-                    ));
+                    let brightness = it
+                        .next()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(100)
+                        .clamp(20, 180);
+                    let visibility = it
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 100.0)
+                        / 100.0;
+                    return Some(Backdrop {
+                        path: self.dir.join(name),
+                        brightness,
+                        visibility,
+                    });
                 }
             }
         }

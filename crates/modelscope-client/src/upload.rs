@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-fn use_lfs(kind: &str, path: &str, size: u64) -> bool {
+pub(super) fn use_lfs(kind: &str, path: &str, size: u64) -> bool {
     if size > 64 * 1024 {
         return true;
     }
@@ -30,11 +30,11 @@ pub(super) fn lfs_action(path: &str, size: u64, oid: &str) -> Value {
     json!({"action":"create","type":"lfs","path":path,"size":size,"sha256":oid,"content":"","encoding":""})
 }
 
-fn normal_action(path: &str, bytes: &[u8]) -> Value {
+pub(super) fn normal_action(path: &str, bytes: &[u8]) -> Value {
     json!({"action":"create","type":"normal","path":path,"size":bytes.len(),"sha256":"","content":STANDARD.encode(bytes),"encoding":"base64"})
 }
 
-fn upload_href<'a>(body: &'a Value, oid: &str, size: u64) -> Result<Option<&'a str>> {
+pub(super) fn upload_href<'a>(body: &'a Value, oid: &str, size: u64) -> Result<Option<&'a str>> {
     let objects = data(body)["objects"]
         .as_array()
         .context("LFS 服务未返回对象列表")?;
@@ -50,6 +50,10 @@ fn upload_href<'a>(body: &'a Value, oid: &str, size: u64) -> Result<Option<&'a s
             && obj.get("size").is_none_or(|n| *n == size),
         "LFS 对象信息不符"
     );
+    object_href(obj)
+}
+
+pub(super) fn object_href(obj: &Value) -> Result<Option<&str>> {
     let Some(upload) = obj["actions"].get("upload") else {
         return Ok(None);
     };

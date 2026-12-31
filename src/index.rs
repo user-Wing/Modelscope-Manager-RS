@@ -1,6 +1,6 @@
 //! Refresh repository snapshots off the UI thread. Each group shares one
 //! authenticated listing and commits the cache atomically for all its roots.
-use crate::data::{Config, Mount, cache, cached_revision, store_index};
+use crate::data::{Config, Mount, cached_revision, gateway_snapshot, store_index};
 use anyhow::{Context, Result};
 use modelscope_client::{Client, FileEntry};
 use std::{collections::HashMap, path::Path, sync::Mutex, time::Instant};
@@ -19,11 +19,12 @@ pub fn reload(data: &Path, m: &Mount, client: &Client) -> Result<Vec<FileEntry>>
     let revision = client.master_revision(&m.repo).ok();
     let mounts = std::slice::from_ref(m);
     if let Some(rev) = revision.as_deref()
-        && let Some((count, missing)) = cached_revision(data, m, rev)?
-        && let Ok(mut files) = cache(data, m, None)
-        && files.len() == count
+        && let Some(mut files) = gateway_snapshot(data, m, rev)
     {
-        if missing > 0 {
+        if files
+            .iter()
+            .any(|f| !f.is_dir && f.last_modified.is_empty())
+        {
             client.retry_index_dates(&m.repo, rev, &mut files);
             store_index(data, mounts, &files, Some(rev))?;
         }

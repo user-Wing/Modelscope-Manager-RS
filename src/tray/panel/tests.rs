@@ -144,13 +144,29 @@ fn capture_native_panel() {
                             s.tray.panel.history.clear();
                         }
                     });
+                    window
+                        .update(cx, |s, w, cx| {
+                            let anchor = super::native::simulate_dpi_change(w);
+                            s.toggle(anchor, w, cx).unwrap();
+                            assert!(s.shown);
+                        })
+                        .unwrap();
                     cx.update_window(window.into(), |_, w, cx| {
-                        w.bounds_changed(cx);
                         w.render_frame(cx);
                         let frame = w.render_to_image().unwrap();
                         frame.save(out.join(format!("tray-{mode}.png"))).unwrap();
+                        let viewport = w.viewport_size();
+                        assert!(
+                            (viewport.width - px(WIDTH as f32)).abs() < px(1.)
+                                && (viewport.height - px(HEIGHT as f32)).abs() < px(1.),
+                            "{viewport:?}"
+                        );
                     })
                     .unwrap();
+                    window.update(cx, |s, w, _| s.dismiss(w)).unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
                 }
                 cx.update(|cx| cx.quit());
             })

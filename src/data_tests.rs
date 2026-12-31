@@ -9,6 +9,25 @@ use rusqlite::Connection;
 use std::{fs, path::Path};
 
 #[test]
+fn regression_new_and_legacy_settings_keep_safe_defaults() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("manager-rs.json");
+    for json in [None, Some("{}"), Some(r#"{"settings":{}}"#)] {
+        if let Some(json) = json {
+            fs::write(&path, json)?;
+        }
+        let mut cfg = Config::load(tmp.path())?;
+        assert!(cfg.settings.trash_enabled && cfg.settings.webui_enabled);
+        cfg.settings.trash_enabled = false;
+        cfg.settings.webui_enabled = false;
+        cfg.save(tmp.path())?;
+        let loaded = Config::load(tmp.path())?;
+        assert!(!loaded.settings.trash_enabled && !loaded.settings.webui_enabled);
+    }
+    Ok(())
+}
+
+#[test]
 fn repository_urls_preserve_unicode_and_reject_untrusted_paths() -> Result<()> {
     let m =
         Mount::parse("modelscope.cn/datasets/user/set/tree/master/%E7%9B%AE%E5%BD%95/test%20one")?;
@@ -353,7 +372,7 @@ fn skin_maps_pages_limits_images_and_avoids_overwrite() -> Result<()> {
     fs::create_dir_all(&source)?;
     fs::write(
         source.join("skin.ini"),
-        "skin_name=深空\ncolor_mode=dark\ncolor=auto\nauto_color_image=bg.png\nrandom_bg=0\nbg.png=-1#75,0#2,1#220,3\n../other.png=2#90\noversize.jpg=5\n",
+        "skin_name=深空\ncolor_mode=dark\ncolor=auto\nauto_color_image=bg.png\nrandom_bg=0\nbg.png=-1#75,0#2,1#220#60,3\n../other.png=2#90\noversize.jpg=5\n",
     )?;
     image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])).save(source.join("bg.png"))?;
     fs::File::create(source.join("oversize.jpg"))?.set_len(10 * 1024 * 1024 + 1)?;
@@ -369,12 +388,20 @@ fn skin_maps_pages_limits_images_and_avoids_overwrite() -> Result<()> {
     assert!(!skin.dir.join("other.exe").exists());
     assert!(!skin.dir.join("oversize.jpg").exists());
     for (page, expected) in [(-1, 75), (0, 20), (1, 180), (3, 100)] {
-        assert_eq!(skin.background(page, 0).unwrap().1, expected);
+        assert_eq!(skin.background(page, 0).unwrap().brightness, expected);
     }
+    assert_eq!(skin.background(1, 0).unwrap().visibility, 0.6);
+    assert_eq!(skin.background(3, 0).unwrap().visibility, 0.0);
     assert!(skin.background(2, 0).is_none());
     skin.random = true;
     skin.save()?;
-    assert_eq!(Skin::load(&data, &folder).background(2, 0).unwrap().1, 100);
+    assert_eq!(
+        Skin::load(&data, &folder)
+            .background(2, 0)
+            .unwrap()
+            .brightness,
+        100
+    );
     assert_eq!(Skin::load(&data, "../night").dir, data.join("skin/current"));
     Ok(())
 }

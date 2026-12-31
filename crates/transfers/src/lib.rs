@@ -105,6 +105,9 @@ pub struct Job {
     active_since: Option<Instant>,
     pub is_image: bool,
     pub conflict: Conflict,
+    /// Branch, tag, or commit to download from. Uploads always target master.
+    #[serde(default = "default_revision")]
+    pub revision: String,
     import_source: Vec<u8>,
     backup_key: Option<(String, u64)>,
 }
@@ -114,6 +117,10 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+fn default_revision() -> String {
+    "master".into()
 }
 
 impl Job {
@@ -146,9 +153,16 @@ impl Job {
             active_since: None,
             is_image: false,
             conflict: Conflict::Resume,
+            revision: default_revision(),
             import_source: Vec::new(),
             backup_key: None,
         }
+    }
+
+    /// Pin a download job to an older commit, branch, or tag.
+    pub fn with_revision(mut self, revision: &str) -> Self {
+        self.revision = revision.to_owned();
+        self
     }
     pub fn upload(
         account: &str,
@@ -192,7 +206,7 @@ impl Job {
             .unwrap()
             .push(kind)
             .extend(self.repo_id.split('/'))
-            .extend(["resolve", "master"])
+            .extend(["resolve", self.revision.as_str()])
             .extend(self.remote.trim_matches('/').split('/'));
         url.to_string()
     }

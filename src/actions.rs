@@ -1,4 +1,42 @@
 use super::*;
+
+/// Files at or below this size are uploaded in shared commits (up to 100
+/// actions per commit) instead of becoming one queue entry each.
+const SMALL_BATCH_LIMIT: u64 = 4 * 1024 * 1024;
+
+fn gather_upload_dir(
+    local: &Path,
+    remote: &str,
+    small: &mut Vec<(PathBuf, String)>,
+    large: &mut Vec<(PathBuf, String)>,
+) -> Result<()> {
+    for entry in fs::read_dir(local).with_context(|| format!("无法读取目录 {}", local.display()))?
+    {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".msm-") && name.ends_with(".part") {
+            continue;
+        }
+        let child_remote = join(remote, &name);
+        validate_path(&child_remote)?;
+        if kind.is_dir() {
+            gather_upload_dir(&entry.path(), &child_remote, small, large)?;
+        } else if kind.is_file() {
+            let size = entry.metadata()?.len();
+            if size <= SMALL_BATCH_LIMIT {
+                small.push((entry.path(), child_remote));
+            } else {
+                large.push((entry.path(), child_remote));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Manager {
     // Running a Win32 modal loop inside a GPUI event handler re-enters App::update.
     pub(super) fn choose<T: 'static>(
@@ -89,35 +127,69 @@ impl Manager {
             "无法跳出当前挂载目录"
         );
         let q = self.queue.clone();
+        let client = self.c.client(&m.account)?;
         self.work(
             "正在整理上传文件…",
             move || {
-                let mut n = 0;
+                let mut small: Vec<(PathBuf, String)> = Vec::new();
+                let mut large: Vec<(PathBuf, String)> = Vec::new();
                 for p in paths {
-                    let remote = join(
-                        &folder,
-                        &p.file_name().context("无效名称")?.to_string_lossy(),
-                    );
+                    let name = p
+                        .file_name()
+                        .context("无效名称")?
+                        .to_string_lossy()
+                        .into_owned();
+                    let remote = join(&folder, &name);
                     validate_path(&remote)?;
                     if p.is_dir() {
-                        n += q
-                            .upload_dir(&m.account, &m.repo.kind, &m.repo.id, &remote, &p)?
-                            .len()
-                    } else {
-                        q.enqueue(Job::upload(
-                            &m.account,
-                            &m.repo.kind,
-                            &m.repo.id,
-                            &remote,
-                            p,
-                        ))?;
-                        n += 1
+                        gather_upload_dir(&p, &remote, &mut small, &mut large)?;
+                    } else if p.is_file() {
+                        let size = p.metadata()?.len();
+                        if size <= SMALL_BATCH_LIMIT {
+                            small.push((p, remote));
+                        } else {
+                            large.push((p, remote));
+                        }
                     }
                 }
-                Ok(n)
+                let queued = large.len();
+                if queued > 0 {
+                    q.enqueue_many(
+                        large
+                            .into_iter()
+                            .map(|(local, remote)| {
+                                Job::upload(&m.account, &m.repo.kind, &m.repo.id, &remote, local)
+                            })
+                            .collect(),
+                    )?;
+                }
+                let report = if small.is_empty() {
+                    None
+                } else {
+                    Some(client.upload_files_batch(&m.repo, &small, |_| Ok(()))?)
+                };
+                Ok((report, queued))
             },
-            |s, n, _| {
-                s.note(format!("已加入 {n} 个上传任务"));
+            |s, (report, queued), cx| {
+                s.analytics = None;
+                let (mut parts, batched) = (Vec::new(), report.as_ref().map_or(0, |r| r.files));
+                if let Some(r) = report {
+                    parts.push(format!(
+                        "{} 个小文件已批量提交（{} 个提交）",
+                        r.files, r.commits
+                    ));
+                }
+                if queued > 0 {
+                    parts.push(format!("{queued} 个大文件已加入传输队列"));
+                }
+                s.note(if parts.is_empty() {
+                    "没有可上传的文件".into()
+                } else {
+                    parts.join("，")
+                });
+                if batched > 0 {
+                    s.reload(cx);
+                }
                 Ok(())
             },
         );
@@ -201,7 +273,7 @@ impl Manager {
         let launch = move |s: &mut Self, player: PathBuf| {
             s.work(
                 "正在打开播放器…",
-                move || integration::play(&player, &client, &mount.repo, &file.path),
+                move || integration::play(&player, &client, &mount.repo, &file.path, file.size),
                 |s, _, _| {
                     s.note("已交给播放器");
                     Ok(())
@@ -252,6 +324,7 @@ impl Manager {
                 self.focus.focus(w, cx);
             }
             "cancel" => {
+                self.compare.dismiss();
                 self.column_menu = false;
                 self.form = None;
                 self.preview = None;
@@ -266,7 +339,7 @@ impl Manager {
                     .iter()
                     .map(|(_, i)| i.read(cx).value().trim().to_string())
                     .collect::<Vec<_>>();
-                if let Err(e) = self.submit(f.action, &values, cx) {
+                if let Err(e) = self.submit(f.action, &values, w, cx) {
                     self.form = Some(f);
                     return Err(e);
                 }
@@ -341,6 +414,7 @@ impl Manager {
             "exit-archive" => {
                 if let Some(p) = self.archive.take() {
                     self.folder = parent(&p).into();
+                    self.archive_size = 0;
                     self.files = Default::default();
                     if let Some(m) = self.current.clone() {
                         self.open(m, false, cx)
@@ -499,15 +573,68 @@ impl Manager {
             "copy" | "move" => {
                 self.mount(true)?;
                 let f = self.one()?;
-                self.ask(id, if id == "copy" {"复制到"} else {"移动到"},
-                    "同一仓库内操作。LFS 文件复用已有对象，普通文件使用 Git 元数据。目标已存在时停止。",
-                    vec![("目标完整路径（含文件名）", f.path)], false, w, cx)
+                let targets = self.cross_targets();
+                let verb = if id == "copy" { "复制" } else { "移动" };
+                let mut info = format!(
+                    "留空“目标仓库序号”表示在当前仓库内{verb}（不传正文）。\n填写下方序号可跨仓库{verb}，只允许本机已保存凭据的可写账户仓库；公共池只读，不能作为目标。\n跨仓库目标默认不覆盖，移动会在回读校验目标大小与 SHA-256 后才删除源文件。\n\n"
+                );
+                if targets.is_empty() {
+                    info.push_str("（当前没有可写入的其他账户仓库）\n");
+                } else {
+                    info.push_str("可写目标仓库：\n");
+                    for (i, m) in targets.iter().take(20).enumerate() {
+                        let label = self
+                            .c
+                            .accounts
+                            .iter()
+                            .find(|a| a.id == m.account)
+                            .map(|a| a.label.as_str())
+                            .unwrap_or("账户");
+                        info.push_str(&format!(
+                            "{i}  {label} · {} · {}  根目录 /{}\n",
+                            m.repo.kind, m.repo.id, m.root
+                        ));
+                    }
+                    if targets.len() > 20 {
+                        info.push_str("… 仅显示前 20 个\n");
+                    }
+                }
+                info.push_str("\n目标完整路径相对于所选仓库（序号留空时为当前仓库路径）。");
+                self.ask(
+                    id,
+                    if id == "copy" { "复制到" } else { "移动到" },
+                    &info,
+                    vec![
+                        ("目标仓库序号（留空=当前仓库）", String::new()),
+                        ("目标完整路径（含文件名）", f.path.clone()),
+                    ],
+                    false,
+                    w,
+                    cx,
+                )
             }
             "delete" => {
                 self.mount(true)?;
                 ensure!(!self.selected.is_empty(), "请先选择项目");
                 let first = &self.files[*self.selected.first().unwrap()].path;
-                self.ask(id,"确认从远端删除", &format!("将删除「{first}」等 {} 个项目及所选目录内的文件。此操作会直接修改远端仓库。",self.selected.len()),vec![],true,w,cx)
+                if self.c.settings.trash_enabled {
+                    let root = self.c.settings.trash_root.trim();
+                    let root = if root.is_empty() { ".manager-trash" } else { root };
+                    self.ask(
+                        id,
+                        "移入回收站",
+                        &format!(
+                            "将把「{first}」等 {} 个项目及其目录内文件移入回收站 {root}，可在“操作与回收站”恢复。此操作只移动文件引用，不下载正文。",
+                            self.selected.len()
+                        ),
+                        vec![],
+                        true,
+                        w,
+                        cx,
+                    )
+                } else {
+                    self.ask(id,"确认从远端删除", &format!("将删除「{first}」等 {} 个项目及所选目录内的文件。此操作会直接修改远端仓库。",self.selected.len()),vec![],true,w,cx)
+                }
             }
             "tags" => {
                 let m = self.mount(false)?;
@@ -540,6 +667,78 @@ impl Manager {
                     cx,
                 )
             }
+            "archive-extract" => {
+                let m = self.current.clone().context("请在资源管理中选择仓库")?;
+                let archive = self.archive.clone().context("请先进入压缩包浏览")?;
+                ensure!(!self.selected.is_empty(), "请先选择压缩包内文件");
+                let mut members: Vec<String> = Vec::new();
+                for index in &self.selected {
+                    let entry = &self.files[*index];
+                    if entry.is_dir {
+                        let prefix = format!("{}/", entry.path);
+                        members.extend(
+                            self.files
+                                .iter()
+                                .filter(|f| !f.is_dir && f.path.starts_with(&prefix))
+                                .map(|f| f.path.clone()),
+                        );
+                    } else {
+                        members.push(entry.path.clone());
+                    }
+                }
+                members.sort();
+                members.dedup();
+                ensure!(!members.is_empty(), "所选目录为空");
+                let total = self.archive_size;
+                let app = self.app.clone();
+                let client = self.c.client(&m.account)?;
+                let dialog = AsyncFileDialog::new()
+                    .set_parent(w)
+                    .set_directory(self.c.settings.download.clone());
+                Self::choose(w, cx, dialog.pick_folder(), move |s, folder, _, _| {
+                    ensure!(
+                        s.current.as_ref().is_some_and(|cur| cur.key() == m.key()),
+                        "仓库已切换，请重新选择目录"
+                    );
+                    let dest: PathBuf = folder.path().into();
+                    let archive = archive.clone();
+                    let members = members.clone();
+                    let m = m.clone();
+                    let app = app.clone();
+                    let client = client.clone();
+                    let dest_worker = dest.clone();
+                    s.work(
+                        "正在提取压缩包内文件…",
+                        move || {
+                            let mut targets = Vec::with_capacity(members.len());
+                            for member in &members {
+                                let mut target = dest_worker.clone();
+                                for part in member.split('/') {
+                                    validate_path(part)?;
+                                    target.push(part);
+                                }
+                                targets.push((member.clone(), target));
+                            }
+                            integration::extract_archive_members(
+                                &app,
+                                &client,
+                                &m.repo,
+                                &archive,
+                                total,
+                                &targets,
+                            )
+                        },
+                        move |s, count, _| {
+                            s.note(format!(
+                                "已从压缩包提取 {count} 个文件到 {}",
+                                dest.display()
+                            ));
+                            Ok(())
+                        },
+                    );
+                    Ok(())
+                });
+            }
             "open" | "play" | "archive" => {
                 let f = self.one()?;
                 if f.is_dir {
@@ -554,6 +753,7 @@ impl Manager {
                 if id == "archive" || file_type(&f) == "archive" {
                     let app = self.app.clone();
                     let path = f.path.clone();
+                    let archive_size = f.size;
                     let seq = self.seq;
                     self.work(
                         "正在按需读取压缩包目录…",
@@ -565,6 +765,7 @@ impl Manager {
                                 s.seq += 1;
                                 tree(&mut files, "");
                                 s.archive = Some(path);
+                                s.archive_size = archive_size;
                                 s.files = Arc::new(files);
                                 s.folder.clear();
                                 s.relist(cx);
@@ -644,6 +845,11 @@ impl Manager {
             ),
             a if a.starts_with("job-") => self.transfer_action(a, w, cx)?,
             a if a.starts_with("dav-") || a == "gateway" => self.dav_action(a, w, cx)?,
+            a if a.starts_with("cmp-") => self.compare_action(a, w, cx)?,
+            "analytics-refresh" | "batch-rename" | "snapshot-new"
+            | "history-refresh" | "dedup-clean" | "operations-refresh" | "smart-save" => {
+                self.insight_action(id, w, cx)?
+            }
             _ => self.settings_action(id, w, cx)?,
         }
         Ok(())
@@ -712,7 +918,19 @@ impl Manager {
         Ok(())
     }
 
-    fn submit(&mut self, id: &'static str, v: &[String], cx: &mut Cx) -> Result<()> {
+    fn submit(
+        &mut self,
+        id: &'static str,
+        v: &[String],
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        if id.starts_with("cmp-") {
+            return self.compare_submit(id, v);
+        }
+        if self.insight_submit(id, v, w, cx)? {
+            return Ok(());
+        }
         let a = v.first().map(String::as_str).unwrap_or("");
         match id {
             "token" => {
@@ -809,18 +1027,49 @@ impl Manager {
             "copy" | "move" | "rename" => {
                 let m = self.mount(true)?;
                 let f = self.one()?;
-                validate_path(a)?;
-                let dest = if id == "rename" {
+                if id == "rename" {
                     ensure!(!a.contains('/'), "请输入名称");
                     ensure!(basename(&f.path) != a, "名称未更改，请输入新名称");
-                    join(parent(&f.path), a)
+                    validate_path(a)?;
+                    let dest = join(parent(&f.path), a);
+                    self.change_paths(m, vec![(f.path, dest)], true)?
                 } else {
-                    a.into()
-                };
-                self.change_paths(m, vec![(f.path, dest)], id != "copy")?
+                    let selector = v.first().map(|s| s.trim()).unwrap_or("");
+                    let target = v.get(1).map(|s| s.trim()).unwrap_or("");
+                    ensure!(!target.is_empty(), "请输入目标完整路径");
+                    if selector.is_empty() {
+                        validate_path(target)?;
+                        self.change_paths(m, vec![(f.path, target.to_owned())], id == "move")?
+                    } else {
+                        let index: usize = selector.parse().context("目标仓库序号应为数字")?;
+                        let targets = self.cross_targets();
+                        let dst = targets
+                            .get(index)
+                            .cloned()
+                            .context("目标仓库序号超出范围")?;
+                        ensure!(
+                            dst.key() != m.key(),
+                            "目标与当前仓库相同，请留空序号以使用同仓库操作"
+                        );
+                        ensure!(
+                            !dst.account.is_empty()
+                                && self.c.accounts.iter().any(|a| a.id == dst.account),
+                            "目标必须是本机已保存凭据的可写账户仓库，不能是公共池"
+                        );
+                        let rel = target.trim_matches('/');
+                        validate_path(rel)?;
+                        let dest = join(&dst.root, rel);
+                        validate_path(&dest)?;
+                        self.submit_copy_move_cross(m, f, dst, dest, id == "move")?
+                    }
+                }
             }
             "delete" => {
                 let m = self.mount(true)?;
+                if self.c.settings.trash_enabled {
+                    self.submit_trash_delete(m, cx)?;
+                    return Ok(());
+                }
                 let client = self.c.client(&m.account)?;
                 let key = m.key();
                 let selected: Vec<_> = self.selected.iter().map(|i| &self.files[*i]).collect();

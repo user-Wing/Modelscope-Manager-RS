@@ -535,7 +535,8 @@ impl Manager {
                     }
                     body = body.child(r)
                 }
-                body=body.child(txt(i18n::tr("页面编号    -1 关于    0 设置    1 资源    2 搜索    3 传输    4 备份    5 图床    6 WebDAV".into()),12.,p.muted).mt_3())
+                body=body.child(txt(i18n::tr("页面编号    -1 关于    0 设置    1 资源    2 搜索    3 传输    4 备份    5 图床    6 WebDAV    7 存储    8 版本    9 比较    10 操作".into()),12.,p.muted).mt_3())
+                    .child(txt(i18n::tr("页面映射格式：页码#亮度（20–180）或 页码#亮度#背景可见度（0–100，数值越大背景越清晰）；多页用英文逗号分隔。".into()),12.,p.muted).mt_1())
                     .child(row().gap_2().mt_4().child(self.btn("导入文件夹","folder-input","import-skin",false,cx)).child(self.btn("导入 ZIP / 7z","archive","import-pack",false,cx)).child(self.btn("导出 ZIP","archive-restore","export-skin",false,cx)))
             }
             4 => body = body.child(self.plugins_view(cx)),
@@ -571,6 +572,47 @@ impl Manager {
                         ));
                 }
                 body = body
+                    .child(o(
+                        "删除时移入回收站",
+                        format!(
+                            "回收站目录：{}（仅在仓库内移动文件引用，可恢复）",
+                            if st.trash_root.trim().is_empty() {
+                                ".manager-trash"
+                            } else {
+                                st.trash_root.trim()
+                            }
+                        ),
+                        flag(st.trash_enabled),
+                        "trash-toggle",
+                    ))
+                    .child(o(
+                        "回收站目录",
+                        "仓库内相对路径；保留原目录结构，便于恢复".into(),
+                        "修改",
+                        "trash-root",
+                    ))
+                    .child(o(
+                        "Web 管理端",
+                        format!(
+                            "仅监听 127.0.0.1:{}，默认开启；开关在重启程序后生效",
+                            st.webui_port
+                        ),
+                        if st.webui_enabled {
+                            "已开启"
+                        } else {
+                            "已关闭"
+                        },
+                        "webui-toggle",
+                    ))
+                    .child(o(
+                        "Web 管理端地址",
+                        self.webui
+                            .as_ref()
+                            .map(|ui| ui.url.clone())
+                            .unwrap_or_else(|| "未启动（重启程序后可用）".into()),
+                        "打开页面",
+                        "webui-site",
+                    ))
                     .child(o(
                         "本地数据",
                         self.data.display().to_string(),
@@ -877,13 +919,20 @@ impl Manager {
             "legacy"=>self.ask(id,"从 Python 版迁移","只读导入本机旧版的 Token 账户、仓库、索引、标签、备份、历史与皮肤。网页会话不导入。导入的队列保持暂停。",vec![("旧版 data 目录",String::new())],false,w,cx),
             "conflict"=>self.c.settings.conflict=(st.conflict+1)%3,
             "light"|"dark"|"system"=>{
-                if self.skin.mode!=id{self.skin.mode=id.into();for (_,m) in &mut self.skin.pictures{*m=m.split(',').map(|x|format!("{}#100",x.split('#').next().unwrap_or(""))).collect::<Vec<_>>().join(",")}self.skin.save()?;self.theme(cx)}
+                if self.skin.mode!=id{self.skin.mode=id.into();for (_,m) in &mut self.skin.pictures{*m=m.split(',').map(|x|{let mut it=x.split('#');let page=it.next().unwrap_or("");match (it.next(),it.next()){(Some(_),Some(op))=>format!("{page}#100#{op}"),_=>format!("{page}#100")}}).collect::<Vec<_>>().join(",")}self.skin.save()?;self.theme(cx)}
             }
             "skin-edit"=>self.ask(id,"主题设置","主题色可填 auto 或 #RRGGBB。文字可使用 [VER] [DS] [US] [RAM] [CPU] [RT] 等。",vec![("皮肤名称",self.skin.name.clone()),("主题色",self.skin.color.clone()),("自动取色图片",self.skin.auto.clone()),("顶部文字",self.skin.top.clone()),("底部文字",self.skin.bottom.clone())],false,w,cx),
             "random"=>{self.skin.random = !self.skin.random;self.skin.save()?}
-            "mapping"=>self.ask(id,"页面映射与亮度","格式为 页码#亮度，多页用英文逗号分隔，亮度 20–180。",vec![("例如 1#80,2#65,3#100",self.skin.pictures[self.skin_idx].1.clone())],false,w,cx),
+            "mapping"=>self.ask(id,"页面映射 · 亮度 · 背景可见度","格式为 页码#亮度 或 页码#亮度#背景可见度，多页用英文逗号分隔。亮度 20–180；背景可见度 0–100，越大背景图越清晰。页码可用 -1、0–10。",vec![("例如 1#80#60,7#90#30,8#100",self.skin.pictures[self.skin_idx].1.clone())],false,w,cx),
             "picture-remove"=>{self.skin.pictures.remove(self.skin_idx);self.skin.save()?;self.pal(cx).apply(cx)}
             "auto-update"=>self.c.settings.auto_update = !st.auto_update,
+            "trash-toggle"=>self.c.settings.trash_enabled = !st.trash_enabled,
+            "webui-toggle"=>self.c.settings.webui_enabled = !st.webui_enabled,
+            "webui-site"=>{
+                if let Some(ui)=&self.webui{cx.open_url(&ui.url)}
+                else{bail!("Web 管理端未启动，请先开启并重启程序")}
+            },
+            "trash-root"=>self.ask(id,"回收站目录","仓库内相对路径，例如 .manager-trash。移入回收站只移动文件引用，不下载正文。",vec![("回收站目录", if st.trash_root.trim().is_empty(){".manager-trash".into()}else{st.trash_root.clone()})],false,w,cx),
             #[cfg(windows)]
             "update"=>self.work("正在检查更新…",update::check,|s,v,_|{s.note(v.map_or("已是最新版本".into(),|v|format!("发现新版本 {v}，请前往设置中的维护页下载")));Ok(())}),
             #[cfg(windows)]
@@ -1005,15 +1054,30 @@ impl Manager {
             }
             "mapping" => {
                 for part in a.split(',') {
-                    let (n, b) = part.trim().split_once('#').unwrap_or((part.trim(), "100"));
+                    let fields: Vec<&str> = part.trim().split('#').collect();
+                    let n = fields.first().copied().unwrap_or("");
+                    let b = fields.get(1).copied().unwrap_or("100");
                     ensure!(
-                        (-1..=6).contains(&n.parse::<i32>()?)
-                            && (20..=180).contains(&b.parse::<i32>()?),
-                        "页码或亮度超出范围"
+                        matches!(fields.len(), 2 | 3)
+                            && (-1..=10).contains(&n.parse::<i32>()?)
+                            && (20..=180).contains(&b.parse::<i32>()?)
+                            && fields
+                                .get(2)
+                                .is_none_or(|o| (0..=100).contains(&o.parse::<i32>().unwrap_or(-1))),
+                        "页码、亮度或背景可见度超出范围"
                     )
                 }
                 self.skin.pictures[self.skin_idx].1 = a.into();
                 self.skin.save()?
+            }
+            "trash-root" => {
+                let root = a.trim().trim_matches('/');
+                validate_path(root)?;
+                ensure!(
+                    !root.is_empty() && !root.contains('\\'),
+                    "回收站目录不能是仓库根目录"
+                );
+                st.trash_root = root.to_owned();
             }
             #[cfg(windows)]
             "package" => {

@@ -16,6 +16,16 @@ pub fn tr(s: String) -> String {
     let text = match s.as_str() {
         "目录不存在，请检查路径" => "Folder not found. Check the path.",
         "路径" => "Path",
+        "搜索快照、备注、分支、标签或提交" => {
+            "Search snapshots, notes, branches, tags or commits"
+        }
+        "搜索版本内的文件名、路径或 SHA-256" => {
+            "Search this version by name, path or SHA-256"
+        }
+        "没有匹配的文件。" => "No matching files.",
+        "没有匹配的快照" => "No matching snapshots",
+        "没有匹配的提交" => "No matching commits",
+        "没有匹配的分支或标签" => "No matching branches or tags",
         "随 Windows 登录运行" => "Start when you sign in to Windows",
         "开机启动" => "Launch at login",
         "文件" => "File",
