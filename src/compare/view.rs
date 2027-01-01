@@ -134,6 +134,61 @@ impl Manager {
                     self.popup.is_none() && ui.panel.is_none() && ui.picker.is_none(),
                     |c| c.tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx)),
                 )
+                .when(
+                    ui.filter == 0 && self.compare_query.read(cx).value().trim().is_empty(),
+                    |cell| {
+                        let depth = r.key.split('/').count().saturating_sub(
+                            ui.folder.split('/').count() + usize::from(!ui.folder.is_empty()),
+                        );
+                        let key = r.key.clone();
+                        let expanded = ui.expanded.contains(&key);
+                        let marker = div()
+                            .ml(px(depth.min(10) as f32 * 14.))
+                            .w(px(16.))
+                            .flex_none();
+                        if !f.is_dir {
+                            return cell.child(marker);
+                        }
+                        cell.child(
+                            marker
+                                .id((if s == 0 { "expand-l" } else { "expand-r" }, i))
+                                .debug_selector(|| format!("cmp-expand-{s}-{i}"))
+                                .cursor_pointer()
+                                .child(ico(
+                                    if expanded {
+                                        "chevron-down"
+                                    } else {
+                                        "chevron-right"
+                                    },
+                                    15.,
+                                    p.fg,
+                                ))
+                                .on_click(cx.listener(move |m, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let ui = &mut m.compare;
+                                    if !ui.expanded.remove(&key) {
+                                        ui.expanded.insert(key.clone());
+                                    }
+                                    let scroll = ui.scroll.clone();
+                                    let selected = std::mem::take(&mut ui.selection);
+                                    m.filter_comparison(cx);
+                                    let ui = &mut m.compare;
+                                    ui.scroll = scroll;
+                                    ui.selection = ui
+                                        .visible
+                                        .iter()
+                                        .copied()
+                                        .filter(|i| selected.contains(i))
+                                        .collect();
+                                    ui.anchor = ui
+                                        .visible
+                                        .iter()
+                                        .position(|i| ui.selection.contains(i))
+                                        .unwrap_or(pos);
+                                })),
+                        )
+                    },
+                )
                 .child(ico(icon, 15., fg))
                 .child(
                     txt(

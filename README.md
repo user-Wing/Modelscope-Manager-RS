@@ -1,6 +1,6 @@
-# ModelScope Manager 2.1.0
+# ModelScope Manager 2.1.1
 
-![源码版本 2.1.0](https://img.shields.io/badge/source-2.1.0-blue) ![Platform](https://img.shields.io/badge/platform-cross-platform) ![GPL-3.0](https://img.shields.io/badge/license-GPLv3-green)
+![源码版本 2.1.1](https://img.shields.io/badge/source-2.1.1-blue) ![Platform](https://img.shields.io/badge/platform-cross-platform) ![GPL-3.0](https://img.shields.io/badge/license-GPLv3-green)
 
 面向 Windows x64 和 Linux x86_64 的 ModelScope 模型与数据集管理器。使用 Rust、GPUI Kit 1.1.0 和独立的 ModelScope HTTP 客户端。GPL-3.0-only。
 
@@ -27,7 +27,7 @@
 
 ```bash
 sudo apt install libxcb1 libxkbcommon-x11-0 libgl1-mesa-dri libegl1 mesa-vulkan-drivers fonts-noto-cjk libsecret-tools gnome-keyring xdg-desktop-portal-gtk xdg-utils git
-tar -xJf ModelScope-Manager-2.1.0-linux-x86_64.tar.xz
+tar -xJf ModelScope-Manager-2.1.1-linux-x86_64.tar.xz
 cd ModelScope-Manager
 ./modelscope-manager
 ```
@@ -46,12 +46,17 @@ cd ModelScope-Manager
 
 按「更新索引」可并行刷新仓库。在服务端确认提交版本未变时，程序直接复用已保存的索引。首次建立索引可能临时占用更多内存。可在底部状态栏查看进度，点击可读完整结果。若有仓库无法访问，程序保留它的上次索引并继续更新其余仓库。按 F5 可为当前仓库补查缺失的提交时间。
 
+### 文件夹传输历史
+
+拖入文件夹上传或选择整个文件夹下载时，历史记录按每次选择保留目录结构。点击文件夹行逐级展开，文件行仍支持右键操作。单独选择的文件和缺少原始分组信息的旧记录保持单列。比较操作按方向显示为批次。
+
 ### 目录比较
 
 左右两栏分别点「本地」或「云端」。选择云端时，先选仓库，再单击文件夹逐级进入。选择器只列出当前层的子目录，可用搜索框筛选，点「上一级」或顶部路径返回。到达目标后点「选择当前目录」，也可以直接选挂载根目录。右键复制或移动到指定文件夹时使用同一选择器。
 
-比较结果按相对路径对齐，缺失的一侧留空。双击进入目录，按 Backspace 返回上级。通过搜索框或状态筛选可递归查看当前目录下的文件。
+比较结果按相对路径对齐，缺失的一侧留空。点文件夹左边的箭头可在列表中逐层展开或收起，两侧同步对齐。双击进入目录，按 Backspace 返回上级。通过搜索框或状态筛选可递归查看当前目录下的文件。
 
+- 预览确认复制、移动、更新或镜像后，状态栏提示「已添加任务」。双向更新按方向分成两批，上传和下载可同时进行。传输期间可以继续右键追加任务。完成后按 F5 刷新比较。云端复用已有对象和本地复制不计入网络速率。
 - 右键菜单作用于点中的一侧。可用 Ctrl 或 Shift 多选，复制或移动至对侧、指定文件夹，也可以重命名、回收、查看属性、定位、导出 HTML 报告。忽略项保留在列表，排除项隐藏，两者都跳过同步。「重置筛选」可恢复。
 - 相同大小但缺少内容依据的文件标为「待校验」。使用「比较内容」可读取文件并校验 SHA-256。选中两侧均有的文件按 F7 可并排查看文本差异。二进制文件及超过 512 KiB 的文件显示完整内容的校验结果。
 - 「同步」有选区时仅处理选区，无选区时处理当前目录及筛选范围。更新会补齐缺失文件并以较新的内容覆盖旧文件，时间相同、未知或内容待校验的差异会跳过。镜像会覆盖目标差异并回收目标独有项。请在确认窗口核对方向、路径和回收清单。

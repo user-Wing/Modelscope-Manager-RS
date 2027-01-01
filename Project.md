@@ -1,6 +1,6 @@
 # ModelScope Manager 项目开发手册
 
-本文沿用 1.x 项目手册的维护范围，按 2.1.0 的 Rust 工作区更新。安装、快捷键和迁移步骤见 [README](README.md)，版本沿革见 [Changelog](Changelog.md)。
+本文沿用 1.x 项目手册的维护范围，按 2.1.1 的 Rust 工作区更新。安装、快捷键和迁移步骤见 [README](README.md)，版本沿革见 [Changelog](Changelog.md)。
 
 ## 目标与运行环境
 
@@ -14,7 +14,7 @@ Linux 入口为 `modelscope-manager`。使用 Rust 1.101、Cargo、C/C++ 工具�
 
 ## 从 1.x 查找对应代码
 
-| 1.x 职责或模块 | 2.1.0 位置 | 维护要点 |
+| 1.x 职责或模块 | 2.1.1 位置 | 维护要点 |
 |---|---|---|
 | `main.py`、`app.py`、`page_shell.py` | `src/main.rs`、`src/view.rs` | GPUI Kit 初始化、窗口、导航、状态更新和后台任务 |
 | 仓库浏览、账户与远端操作 | `src/actions.rs`、`src/address.rs`、`src/drag.rs`、`src/file_clipboard.rs` | 路径相对仓库根目录。点击路径直接跳转，点击留白原位编辑 |

@@ -7,6 +7,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 mod controls;
 mod operations;
+pub(super) use operations::run_queued;
 mod view;
 use operations::{Action, Plan};
 #[cfg(test)]
@@ -14,7 +15,7 @@ mod tests;
 
 const LOCAL_BIN: &str = ".msm-recycle";
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) enum Location {
     Local(PathBuf),
     Cloud(Mount, String),
@@ -293,7 +294,7 @@ fn scan(
     align(ends, heads, files, fold_case)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Diff {
     Same,
     Different,
@@ -309,7 +310,7 @@ impl Diff {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Row {
     key: String,
     sides: [Option<FileEntry>; 2],
@@ -571,6 +572,7 @@ pub(super) struct CompareUi {
     loading: bool,
     busy: bool,
     folder: String,
+    expanded: HashSet<String>,
     fold_case: bool,
     filter: usize,
     visible: Vec<usize>,

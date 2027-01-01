@@ -1,6 +1,69 @@
 use super::*;
 use crate::i18n::tr;
 
+enum HistoryRow {
+    File(usize, usize),
+    Folder {
+        key: (String, String),
+        depth: usize,
+        count: usize,
+        size: u64,
+        first: usize,
+    },
+}
+
+fn history_rows(
+    jobs: &[Job],
+    indices: Vec<usize>,
+    open: &HashSet<(String, String)>,
+) -> Vec<HistoryRow> {
+    let mut folders = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    let mut children = vec![Vec::new()];
+    'file: for i in indices {
+        let mut parent = 0;
+        let mut depth = 0;
+        if let Some((group, dir)) = &jobs[i].folder {
+            for end in dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]) {
+                let key = (group.clone(), dir[..end].to_owned());
+                let index = *folders.entry(key.clone()).or_insert_with(|| {
+                    let index = rows.len();
+                    children[parent].push(index);
+                    children.push(Vec::new());
+                    rows.push(HistoryRow::Folder {
+                        key: key.clone(),
+                        depth,
+                        count: 0,
+                        size: 0,
+                        first: i,
+                    });
+                    index
+                });
+                if let HistoryRow::Folder { count, size, .. } = &mut rows[index] {
+                    *count += 1;
+                    *size += jobs[i].total;
+                }
+                if !open.contains(&key) {
+                    continue 'file;
+                }
+                parent = index + 1;
+                depth += 1;
+            }
+        }
+        children[parent].push(rows.len());
+        rows.push(HistoryRow::File(i, depth));
+        children.push(Vec::new());
+    }
+    let mut nodes: Vec<_> = rows.into_iter().map(Some).collect();
+    let mut stack = children[0].iter().rev().copied().collect::<Vec<_>>();
+    let mut result = Vec::with_capacity(nodes.len());
+    while let Some(i) = stack.pop() {
+        result.push(nodes[i].take().unwrap());
+        stack.extend(children[i + 1].iter().rev().copied());
+    }
+    result
+}
+
 fn state(job: &Job) -> &'static str {
     match job.status {
         Status::Queued => "等待中",
@@ -396,6 +459,25 @@ impl Manager {
     }
 
     fn visible_jobs(&self, cx: &Cx) -> Vec<usize> {
+        self.job_rows(cx)
+            .into_iter()
+            .filter_map(|row| match row {
+                HistoryRow::File(i, _) => Some(i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn job_rows(&self, cx: &Cx) -> Vec<HistoryRow> {
+        let list = self.filtered_jobs(cx);
+        if self.history() {
+            history_rows(&self.jobs, list, &self.history_open)
+        } else {
+            list.into_iter().map(|i| HistoryRow::File(i, 0)).collect()
+        }
+    }
+
+    fn filtered_jobs(&self, cx: &Cx) -> Vec<usize> {
         let terms = search(self.task_query.read(cx).value().as_ref());
         let images = self.page == 5;
         let mut list: Vec<_> = self
@@ -465,7 +547,7 @@ impl Manager {
             .collect()
     }
 
-    fn job_row(&self, j: &Job, cx: &Cx) -> Stateful<Div> {
+    fn job_row(&self, j: &Job, depth: usize, cx: &Cx) -> Stateful<Div> {
         let p = self.pal(cx);
         let id = j.id;
         let selected = self.job_selection.contains(&id);
@@ -624,6 +706,7 @@ impl Manager {
                         .flex_1()
                         .gap(px(7.))
                         .pr(px(6.))
+                        .pl(px(depth.min(10) as f32 * 15.))
                         .child(ico(icon, 15., kind))
                         .child(
                             txt(basename(&j.remote).to_owned(), 13., p.fg)
@@ -670,7 +753,7 @@ impl Manager {
     pub(super) fn job_table(&self, cx: &Cx) -> Div {
         let p = self.pal(cx);
         let images = self.page == 5;
-        let shown = self.visible_jobs(cx);
+        let shown = self.filtered_jobs(cx);
         let count = shown.len();
         let size = shown.iter().map(|&i| self.jobs[i].total).sum::<u64>();
         let complete = shown.iter().map(|&i| self.jobs[i].completed).sum::<u64>();
@@ -678,6 +761,11 @@ impl Manager {
             .iter()
             .filter(|&&i| self.job_selection.contains(&self.jobs[i].id))
             .count();
+        let shown = if self.history() {
+            history_rows(&self.jobs, shown, &self.history_open)
+        } else {
+            shown.into_iter().map(|i| HistoryRow::File(i, 0)).collect()
+        };
         let mut table = col().flex_1().min_h_0().min_w_0().overflow_hidden();
         if !images {
             table = table.child(
@@ -761,11 +849,81 @@ impl Manager {
             table = table.child(
                 uniform_list(
                     if images { "image-list" } else { "job-list" },
-                    count,
+                    shown.len(),
                     cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                         range
-                            .filter_map(|i| s.jobs.get(shown[i]))
-                            .map(|j| s.job_row(j, cx))
+                            .map(|i| match &shown[i] {
+                                HistoryRow::File(index, depth) => {
+                                    s.job_row(&s.jobs[*index], *depth, cx)
+                                }
+                                HistoryRow::Folder {
+                                    key,
+                                    depth,
+                                    count,
+                                    size,
+                                    first,
+                                } => {
+                                    let key = key.clone();
+                                    let expanded = s.history_open.contains(&key);
+                                    let job = &s.jobs[*first];
+                                    row()
+                                        .id(("history-folder", i))
+                                        .debug_selector(move || format!("history-folder-{i}"))
+                                        .w_full()
+                                        .px(px(9.))
+                                        .gap_2()
+                                        .h(px(if s.c.settings.compact { 30. } else { 37. }))
+                                        .border_b_1()
+                                        .border_color(rgb(p.line))
+                                        .cursor_pointer()
+                                        .hover(move |el| el.bg(rgb(p.hover)))
+                                        .child(
+                                            row()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .gap_1()
+                                                .pl(px((*depth).min(10) as f32 * 15.))
+                                                .child(ico(
+                                                    if expanded {
+                                                        "chevron-down"
+                                                    } else {
+                                                        "chevron-right"
+                                                    },
+                                                    14.,
+                                                    p.muted,
+                                                ))
+                                                .child(ico("folder", 15., p.accent))
+                                                .child(
+                                                    txt(
+                                                        format!("{} ({count})", basename(&key.1)),
+                                                        13.,
+                                                        p.fg,
+                                                    )
+                                                    .truncate(),
+                                                ),
+                                        )
+                                        .child(txt(bytes(*size), 12., p.muted))
+                                        .child(ico(
+                                            if job.direction == Direction::Download {
+                                                "arrow-down"
+                                            } else {
+                                                "arrow-up"
+                                            },
+                                            14.,
+                                            p.accent,
+                                        ))
+                                        .child(cell(&job.repo_id, COLUMNS[6].1, p.muted))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            if !s.history_open.remove(&key) {
+                                                s.history_open.insert(key.clone());
+                                            }
+                                            s.job_selection.clear();
+                                            s.job = None;
+                                            s.popup = None;
+                                            cx.notify();
+                                        }))
+                                }
+                            })
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -1439,5 +1597,53 @@ mod tests {
             wait(2);
             assert_eq!(q.job(first).unwrap().error, original.error);
         });
+    }
+    use super::{HashSet, HistoryRow, history_rows};
+    #[cfg(debug_assertions)]
+    #[gpui_kit::test]
+    fn history_expands_one_level_at_a_time(cx: &mut gpui_kit::TestAppContext) {
+        use crate::ui_tests::{click, with_explorer};
+        use gpui_kit::test::TestWindowExt;
+        with_explorer(cx, |ui, manager| {
+            ui.update(|w, cx| {
+                manager.update(cx, |s, cx| {
+                    let mut job = Job::upload("fixture", "dataset", "test/r", "a/b/c", "c");
+                    job.folder = Some(("group".into(), "a/b".into()));
+                    job.total = 42;
+                    s.queue.record_uploads(vec![job]).unwrap();
+                    s.go(3);
+                    s.filter = 4;
+                    s.jobs = s.queue.jobs();
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            });
+            assert!(ui.debug_bounds("job-row-1").is_none());
+            click(ui, "history-folder-0");
+            assert!(ui.debug_bounds("job-row-1").is_none());
+            click(ui, "history-folder-1");
+            assert!(ui.debug_bounds("job-row-1").is_some());
+            click(ui, "history-folder-0");
+            assert!(ui.debug_bounds("job-row-1").is_none());
+        })
+    }
+
+    #[test]
+    fn history_keeps_separate_drops_and_single_files() {
+        let mut a = Job::upload("", "dataset", "test/a", "a/b/c", "c");
+        let single = a.clone();
+        a.folder = Some(("one".into(), "a/b".into()));
+        let mut b = a.clone();
+        b.folder = Some(("two".into(), "a/b".into()));
+        let jobs = [a, b, single];
+        let mut open = HashSet::new();
+        let rows = |open: &HashSet<_>| history_rows(&jobs, vec![0, 1, 2], open);
+        assert_eq!(rows(&open).len(), 3);
+        open.insert(("one".to_string(), "a".to_string()));
+        assert_eq!(rows(&open).len(), 4);
+        open.insert(("one".to_string(), "a/b".to_string()));
+        assert_eq!(rows(&open).len(), 5);
+        assert!(matches!(rows(&open)[2], HistoryRow::File(0, 2)));
+        assert!(matches!(rows(&open)[4], HistoryRow::File(2, 0)));
     }
 }

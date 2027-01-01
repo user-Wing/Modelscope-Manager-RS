@@ -123,6 +123,7 @@ impl Queue {
         let selected = selected.trim_matches('/');
         let prefix = format!("{selected}/");
         let parent = selected.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let group = uuid::Uuid::new_v4().to_string();
         let mut targets = HashSet::new();
         let mut jobs = Vec::new();
         for entry in entries.iter().filter(|f| !f.is_dir) {
@@ -153,6 +154,9 @@ impl Queue {
                 entry.size,
                 &entry.sha256,
             );
+            if let Some((dir, _)) = relative.rsplit_once('/') {
+                job.folder = Some((group.clone(), dir.into()));
+            }
             job.conflict = conflict;
             jobs.push(job);
         }
@@ -235,6 +239,7 @@ impl Queue {
             );
         }
         let mut jobs = Vec::new();
+        let group = uuid::Uuid::new_v4().to_string();
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
@@ -270,6 +275,15 @@ impl Queue {
                 &join_remote(&remote, relative),
                 path,
             );
+            if let Some(name) = root.file_name() {
+                let dir = relative.rsplit_once('/').map_or("", |(dir, _)| dir);
+                job.folder = Some((
+                    group.clone(),
+                    join_remote(&name.to_string_lossy(), dir)
+                        .trim_end_matches('/')
+                        .into(),
+                ));
+            }
             if backup.is_some() {
                 job.backup_key = Some((key.clone(), mtime));
             }

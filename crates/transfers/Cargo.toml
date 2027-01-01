@@ -9,7 +9,7 @@ anyhow = "1"
 modelscope-client = { path = "../modelscope-client" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 time = { version = "0.3", features = ["local-offset"] }

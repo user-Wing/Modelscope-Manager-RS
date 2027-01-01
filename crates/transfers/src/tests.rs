@@ -482,3 +482,101 @@ fn saved_speed_excludes_verification_and_paused_time() -> Result<()> {
     assert_eq!(old.average_speed(), None);
     Ok(())
 }
+
+#[test]
+fn comparison_duplex_and_followup() -> Result<()> {
+    let dir = tempdir()?;
+    let q = queue(dir.path())?;
+    q.set_comparison_runner(|dir, _, mut meter| {
+        while !dir.join("go").exists() {
+            meter.advance(1024)?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    });
+    let mut down = Job::download(
+        "",
+        "dataset",
+        "test/a",
+        "a",
+        dir.path().join("a"),
+        1000000,
+        "",
+    );
+    down.comparison = Some("test".into());
+    let mut up = down.clone();
+    up.direction = Direction::Upload;
+    up.local = dir.path().join("b");
+    let ids = q.enqueue_many(vec![up.clone(), down])?;
+    let next = q.enqueue(up)?;
+    let start = Instant::now();
+    while ids.iter().any(|&id| q.job(id).unwrap().speed == 0) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(q.job(next).unwrap().status, Status::Queued);
+    assert!(q.take_comparison_bytes().iter().all(|&n| n > 0));
+    q.pause(ids[0])?;
+    assert_eq!(q.job(ids[0]).unwrap().speed, 0);
+    q.resume(ids[0])?;
+    fs::write(dir.path().join("go"), "")?;
+    for id in ids.into_iter().chain([next]) {
+        assert_eq!(wait(&q, id).status, Status::Completed);
+        assert_eq!(q.job(id).unwrap().speed, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn folder_history_survives_restart() -> Result<()> {
+    let dir = tempdir()?;
+    let q = queue(dir.path())?;
+    let mut job = Job::upload(
+        "account",
+        "dataset",
+        "test/r",
+        "a/b/c",
+        dir.path().join("c"),
+    );
+    job.folder = Some(("batch".into(), "a/b".into()));
+    job.total = 42;
+    q.record_uploads(vec![job])?;
+    drop(q);
+    let q = queue(dir.path())?;
+    let j = &q.jobs()[0];
+    assert_eq!(j.folder.as_ref().unwrap().1, "a/b");
+    assert_eq!(j.status, Status::Completed);
+    assert_eq!(j.completed, 42);
+    Ok(())
+}
+
+#[test]
+fn folder_download_remembers_selection_root() -> Result<()> {
+    let dir = tempdir()?;
+    let q = queue(dir.path())?;
+    let repo = modelscope_client::Repo::new("test/r", "dataset");
+    let entry = modelscope_client::FileEntry {
+        path: "outer/a/b/file".into(),
+        size: 1,
+        ..Default::default()
+    };
+    let dest = dir.path().join("a/b");
+    fs::create_dir_all(&dest)?;
+    fs::write(dest.join("file"), "a")?;
+    let get = |selected: &str| -> Result<Job> {
+        let id = q.download_tree(
+            "",
+            &repo,
+            std::slice::from_ref(&entry),
+            selected,
+            dir.path(),
+            Conflict::Skip,
+        )?[0];
+        Ok(wait(&q, id))
+    };
+    let folder = get("outer/a")?;
+    assert_eq!(folder.folder.as_ref().unwrap().1, "a/b");
+    fs::write(dir.path().join("file"), "a")?;
+    assert!(get(&entry.path)?.folder.is_none());
+    Ok(())
+}

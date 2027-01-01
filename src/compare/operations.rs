@@ -10,6 +10,7 @@ pub(super) enum Action {
     Mirror(usize),
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Plan {
     pub copy: [Vec<usize>; 2],
     pub remove: [Vec<usize>; 2],
@@ -156,14 +157,33 @@ impl Plan {
         )
     }
 
+    #[cfg(test)]
     pub fn run(&self, cfg: &Config, data: &Path, result: &Comparison) -> Result<()> {
+        self.execute(cfg, data, result, None)
+    }
+
+    fn execute(
+        &self,
+        cfg: &Config,
+        data: &Path,
+        result: &Comparison,
+        mut meter: Option<manager_transfers::Meter>,
+    ) -> Result<()> {
+        let tick = |meter: &mut Option<manager_transfers::Meter>, bytes| match meter {
+            Some(m) if bytes == 0 => m.wait(),
+            Some(m) => m.advance(bytes),
+            None => Ok(()),
+        };
+        tick(&mut meter, 0)?;
         if (0..2)
             .any(|s| !self.remove[s].is_empty() && matches!(result.ends[s], Location::Cloud(..)))
         {
             insight::check_journal(data).context("无法写入回收记录，已停止操作")?;
         }
         for s in 0..2 {
-            result.ends[s].check(cfg, &result.heads[s])?;
+            if meter.is_none() || matches!(result.ends[s], Location::Local(_)) {
+                result.ends[s].check(cfg, &result.heads[s])?;
+            }
             for &i in self.copy[s].iter().chain(&self.remove[s]) {
                 check_local(result, i, s)?;
             }
@@ -200,7 +220,25 @@ impl Plan {
                         fs::create_dir_all(dest.parent().context("目标目录无效")?)?;
                         let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
                         let mut r = reader(cfg, result, i, s)?;
-                        let n = std::io::copy(&mut r, &mut tmp)?;
+                        let mut buf = vec![0u8; 256 * 1024];
+                        let mut n = 0;
+                        loop {
+                            let count = r.read(&mut buf)?;
+                            if count == 0 {
+                                break;
+                            }
+                            tmp.write_all(&buf[..count])?;
+                            n += count as u64;
+                            tick(
+                                &mut meter,
+                                if matches!(result.ends[s], Location::Cloud(..)) {
+                                    count as u64
+                                } else {
+                                    0
+                                },
+                            )?;
+                        }
+                        tick(&mut meter, 0)?;
                         ensure!(n == file.size, "源文件大小已变化：{path}");
                         tmp.flush()?;
                         if insight::is_sha(&file.sha256) {
@@ -234,11 +272,15 @@ impl Plan {
                             ))
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let mut upload = meter.clone();
                     cfg.client(&m.account)?.upload_files_batch_at(
                         &m.repo,
                         &files,
                         Some(&heads[d]),
-                        |_| Ok(()),
+                        move |bytes| match &mut upload {
+                            Some(m) => m.advance(bytes),
+                            None => Ok(()),
+                        },
                     )?;
                 }
                 (Location::Cloud(src, _), Location::Cloud(dst, _)) => {
@@ -250,11 +292,23 @@ impl Plan {
                     if shared && selected.iter().all(|&i| result.rows[i].sides[d].is_none()) {
                         client.change_files_at(&dst.repo, &pairs, false, Some(&heads[d]))?;
                     } else {
+                        let meters = std::sync::Mutex::new(
+                            meter.as_ref().map(|m| (m.download_side(), m.clone())),
+                        );
                         cfg.client(&src.account)?.copy_paths_at(
                             (&src.repo, &result.heads[s]),
                             &client,
                             (&dst.repo, &heads[d]),
                             &pairs,
+                            move |down, up| {
+                                if let Some((download, upload)) = meters.lock().unwrap().as_mut() {
+                                    if down > 0 {
+                                        download.advance(down)?;
+                                    }
+                                    upload.advance(up)?;
+                                }
+                                Ok(())
+                            },
                         )?;
                     }
                 }
@@ -266,6 +320,7 @@ impl Plan {
                 }
             }
         }
+        tick(&mut meter, 0)?;
         // Confirm every transfer before any move or mirror can retire an original.
         for s in 0..2 {
             let d = 1 - s;
@@ -314,6 +369,7 @@ impl Plan {
             }
         }
         for s in 0..2 {
+            tick(&mut meter, 0)?;
             let retiring = &self.remove[s];
             if retiring.is_empty() {
                 continue;
@@ -321,6 +377,7 @@ impl Plan {
             match &result.ends[s] {
                 Location::Local(root) => {
                     for &i in retiring.iter().rev() {
+                        tick(&mut meter, 0)?;
                         let file = result.rows[i].file(s)?;
                         let path = safe_path(root, &file.path)?;
                         if file.is_dir {
@@ -382,6 +439,7 @@ impl Plan {
                             ),
                         ));
                     }
+                    tick(&mut meter, 0)?;
                     trash_cloud(&client, m, &heads[s], data, &pairs)?;
                 }
             }
@@ -701,4 +759,152 @@ pub(super) fn jobs(cfg: &Config, r: &Comparison, s: usize, items: &[usize]) -> R
     }
     ensure!(!jobs.is_empty(), "没有可加入的文件");
     Ok(jobs)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Batch {
+    ends: [Location; 2],
+    heads: [String; 2],
+    rows: Vec<Row>,
+    plan: Plan,
+}
+
+impl Plan {
+    pub fn into_jobs(self, r: &Comparison) -> Result<Vec<Job>> {
+        let mut jobs = Vec::new();
+        for s in 0..2 {
+            let d = 1 - s;
+            if self.copy[s].is_empty() && (!self.copy[d].is_empty() || self.remove[s].is_empty()) {
+                continue;
+            }
+            let mut plan = self.clone();
+            plan.copy[d].clear();
+            // Keep ancestor spellings for case-insensitive comparisons.
+            let mut indices = BTreeSet::new();
+            for &i in plan.copy.iter().chain(&plan.remove).flatten() {
+                indices.insert(i);
+                let mut key = parent(&r.rows[i].key);
+                while !key.is_empty() {
+                    indices.insert(r.index[key]);
+                    key = parent(key);
+                }
+            }
+            let remap: HashMap<_, _> = indices
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(new, old)| (old, new))
+                .collect();
+            let items = if plan.copy[s].is_empty() {
+                &plan.remove[s]
+            } else {
+                &plan.copy[s]
+            };
+            let total = plan.copy[s]
+                .iter()
+                .map(|&i| r.rows[i].sides[s].as_ref().unwrap().size)
+                .sum();
+            let first = items[0];
+            let mut local = PathBuf::new();
+            let mut remote = r.rows[first].name().to_owned();
+            let mut cloud = None;
+            for side in [s, d] {
+                let relative = r.rel(first, side);
+                match &r.ends[side] {
+                    Location::Local(root) => local = root.join(relative),
+                    Location::Cloud(m, dir) => {
+                        cloud = Some(m);
+                        remote = join(dir, &relative);
+                    }
+                }
+            }
+            let (account, kind, repo) = cloud
+                .map(|m| (m.account.as_str(), m.repo.kind.as_str(), m.repo.id.as_str()))
+                .unwrap_or(("", "local", "本地比较"));
+            if items.len() > 1 {
+                remote = format!("{remote} 等 {} 项", items.len());
+            }
+            let mut job = Job::download(account, kind, repo, &remote, local, total, "");
+            if matches!(r.ends[d], Location::Cloud(..)) {
+                job.direction = Direction::Upload;
+            }
+            for i in plan.copy.iter_mut().chain(&mut plan.remove).flatten() {
+                *i = remap[i];
+            }
+            let batch = Batch {
+                ends: r.ends.clone(),
+                heads: r.heads.clone(),
+                rows: indices.into_iter().map(|i| r.rows[i].clone()).collect(),
+                plan,
+            };
+            job.comparison = Some(serde_json::to_string(&batch)?.into());
+            jobs.push(job);
+        }
+        ensure!(!jobs.is_empty(), "没有可添加的任务");
+        Ok(jobs)
+    }
+}
+
+pub(crate) fn run_queued(
+    data: &Path,
+    payload: &str,
+    meter: manager_transfers::Meter,
+) -> Result<()> {
+    let Batch {
+        ends,
+        heads,
+        rows,
+        plan,
+    } = serde_json::from_str(payload)?;
+    check_roots(&ends)?;
+    let cfg = Config::load(data)?;
+    let index = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.key.clone(), i))
+        .collect();
+    let mut result = Comparison {
+        ends,
+        heads,
+        rows,
+        index,
+        counts: [0; 6],
+    };
+    // Earlier jobs may have committed unrelated files since the preview.
+    for s in 0..2 {
+        let Location::Cloud(m, dir) = &result.ends[s] else {
+            continue;
+        };
+        ensure!(
+            cfg.mounts.iter().any(|x| x.key() == m.key()),
+            "仓库已移除，请重新选择"
+        );
+        let client = cfg.client(&m.account)?;
+        let head = client.master_revision(&m.repo)?;
+        if head == result.heads[s] {
+            continue;
+        }
+        let tree: HashMap<_, _> = client
+            .snapshot_files(&m.repo, &head)?
+            .into_iter()
+            .map(|f| (f.path.clone(), f))
+            .collect();
+        for &i in plan.copy.iter().chain(&plan.remove).flatten() {
+            let path = join(dir, &result.rel(i, s));
+            let same = match (&result.rows[i].sides[s], tree.get(&path)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.is_dir == b.is_dir
+                        && a.size == b.size
+                        && (a.is_dir
+                            || !a.blob_id.is_empty() && a.blob_id == b.blob_id
+                            || insight::is_sha(&a.sha256) && a.sha256 == b.sha256)
+                }
+                _ => false,
+            };
+            ensure!(same, "云端项目已变化，请重新比较：{path}");
+        }
+        result.heads[s] = head;
+    }
+    plan.execute(&cfg, data, &result, Some(meter))
 }

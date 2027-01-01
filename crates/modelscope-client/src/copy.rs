@@ -15,9 +15,26 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::PathBuf,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
+
+type CopyProgress = Arc<dyn Fn(u64, u64) -> Result<()> + Send + Sync>;
+
+struct Relay<R> {
+    reader: R,
+    downloading: bool,
+    progress: CopyProgress,
+}
+
+impl<R: Read> Read for Relay<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        (self.progress)(if self.downloading { n as u64 } else { 0 }, n as u64)
+            .map_err(std::io::Error::other)?;
+        Ok(n)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CopyOptions {
@@ -185,6 +202,7 @@ impl Client {
         repo: &Repo,
         revision: &str,
         file: &SourceFile,
+        progress: &CopyProgress,
     ) -> Result<(String, tempfile::TempPath, u64)> {
         let url = self.download_url_at(repo, &file.path, revision)?;
         let mut response = self.open_download(&url)?;
@@ -197,6 +215,7 @@ impl Client {
             if n == 0 {
                 break;
             }
+            progress(n as u64, 0)?;
             read += n as u64;
             if file.size > 0 {
                 ensure!(read <= file.size, "源文件大小已变化：{}", file.path);
@@ -312,6 +331,7 @@ impl Client {
             (dst_repo, &dst_head),
             pairs,
             options,
+            Arc::new(|_, _| Ok(())),
         )
     }
 
@@ -322,6 +342,7 @@ impl Client {
         dst_client: &Client,
         target: (&Repo, &str),
         paths: &[(String, String)],
+        progress: impl Fn(u64, u64) -> Result<()> + Send + Sync + 'static,
     ) -> Result<CopyReport> {
         dst_client.require_auth()?;
         ensure!(!paths.is_empty(), "未选择文件");
@@ -349,6 +370,7 @@ impl Client {
                 message: "Sync files via ModelScope Manager".into(),
                 ..Default::default()
             },
+            Arc::new(progress),
         )
     }
 
@@ -359,6 +381,7 @@ impl Client {
         (dst_repo, dst_head): (&Repo, &str),
         pairs: Vec<(String, String, u64, String)>,
         options: CopyOptions,
+        progress: CopyProgress,
     ) -> Result<CopyReport> {
         let existing = dst_client
             .list_files_at(dst_repo, dst_head)?
@@ -393,7 +416,8 @@ impl Client {
                     path: src.clone(),
                     size: *size,
                 };
-                let (hash, temp, read) = self.hash_source(src_repo, src_revision, &file)?;
+                let (hash, temp, read) =
+                    self.hash_source(src_repo, src_revision, &file, &progress)?;
                 let temp_path = temp.to_path_buf();
                 temps.push(temp);
                 items.push(Item {
@@ -424,17 +448,34 @@ impl Client {
             match targets.get(oid).and_then(|v| v.as_ref()) {
                 Some(href) => {
                     if let Some(path) = &item.temp {
-                        dst_client.put_stream(href, item.size, File::open(path)?)?;
+                        dst_client.put_stream(
+                            href,
+                            item.size,
+                            Relay {
+                                reader: File::open(path)?,
+                                downloading: false,
+                                progress: progress.clone(),
+                            },
+                        )?;
                     } else {
                         let url = self.download_url_at(src_repo, &item.src, src_revision)?;
                         let response = self.open_download(&url)?;
-                        dst_client.put_stream(href, item.size, response)?;
+                        dst_client.put_stream(
+                            href,
+                            item.size,
+                            Relay {
+                                reader: response,
+                                downloading: true,
+                                progress: progress.clone(),
+                            },
+                        )?;
                     }
                     uploaded += 1;
                 }
                 None => reused += 1,
             }
         }
+        progress(0, 0)?;
         let base = if options.message.trim().is_empty() {
             "Copy via ModelScope Manager"
         } else {

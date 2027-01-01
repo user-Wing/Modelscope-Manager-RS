@@ -4440,7 +4440,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "manager-integrations"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4463,7 +4463,7 @@ dependencies = [
 
 [[package]]
 name = "manager-transfers"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "fs2",
@@ -4614,7 +4614,7 @@ dependencies = [
 
 [[package]]
 name = "modelscope-client"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4629,7 +4629,7 @@ dependencies = [
 
 [[package]]
 name = "modelscope-manager"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "arboard",

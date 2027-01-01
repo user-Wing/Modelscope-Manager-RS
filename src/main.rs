@@ -124,6 +124,7 @@ struct Manager {
     dav_link: usize,
     dav_overview: dav::Overview,
     dav_selected: usize,
+    history_open: HashSet<(String, String)>,
     job_selection: BTreeSet<u64>,
     jobs: Vec<Job>,
     queue: Queue,
@@ -169,6 +170,7 @@ struct Manager {
     status: String,
     failure: bool,
     seq: u64,
+    transfer_sample: Instant,
     last_tick: i64,
     started: Instant,
     last_index: i64,
@@ -214,6 +216,7 @@ impl Drop for Manager {
 }
 impl Manager {
     fn new(app: PathBuf, c: Config, queue: Queue, w: &mut Window, cx: &mut Cx) -> Self {
+        queue.set_comparison_runner(compare::run_queued);
         i18n::set_english(c.settings.english);
         w.set_window_title("ModelScope Manager");
         let data = data_dir(&app);
@@ -320,6 +323,7 @@ impl Manager {
             dav_link: 0,
             dav_overview: Default::default(),
             dav_selected: 0,
+            history_open: Default::default(),
             job_selection: Default::default(),
             jobs,
             queue,
@@ -367,6 +371,7 @@ impl Manager {
             status: "就绪".into(),
             failure: false,
             seq: 0,
+            transfer_sample: Instant::now(),
             last_tick: 0,
             started: Instant::now(),
             last_index: now(),
@@ -487,20 +492,27 @@ impl Manager {
         }
         let old = std::mem::replace(&mut self.jobs, self.queue.jobs());
         self.sync_job_selection();
-        self.down = 0;
-        self.up = 0;
+        let seconds = self.transfer_sample.elapsed().as_secs_f64().max(0.001);
+        self.transfer_sample = Instant::now();
+        [self.down, self.up] = self
+            .queue
+            .take_comparison_bytes()
+            .map(|n| (n as f64 / seconds) as u64);
+        let completed: HashSet<_> = old
+            .iter()
+            .filter(|j| j.status == Status::Completed && j.finished_at >= t - 5)
+            .map(|j| j.id)
+            .collect();
         let mut refresh = false;
         for j in &self.jobs {
-            if j.direction == Direction::Download {
-                self.down += j.speed
-            } else {
-                self.up += j.speed
+            if j.comparison.is_none() {
+                if j.direction == Direction::Download {
+                    self.down += j.speed
+                } else {
+                    self.up += j.speed
+                }
             }
-            if j.finished_at >= t - 5
-                && j.status == Status::Completed
-                && !old
-                    .iter()
-                    .any(|x| x.id == j.id && x.status == Status::Completed)
+            if j.finished_at >= t - 5 && j.status == Status::Completed && !completed.contains(&j.id)
             {
                 if j.is_image {
                     cx.write_to_clipboard(ClipboardItem::new_string(j.direct_url()));

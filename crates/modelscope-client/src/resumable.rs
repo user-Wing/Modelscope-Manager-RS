@@ -301,6 +301,15 @@ impl Client {
             }
             self.commit(repo, &message, &actions)
                 .with_context(|| format!("批量上传失败，之前已提交 {} 个文件", index * 100))?;
+            drop(_guard);
+            let inline = chunk
+                .iter()
+                .filter(|(_, _, _, oid)| oid.is_none())
+                .map(|(_, _, size, _)| *size)
+                .sum::<u64>();
+            if inline > 0 {
+                shared.lock().map_err(|_| anyhow::anyhow!("进度锁不可用"))?(inline)?;
+            }
             if expected.is_some() && index + 1 < chunks {
                 expected = Some(self.master_revision(repo)?);
             }

@@ -108,6 +108,11 @@ pub struct Job {
     /// Branch, tag, or commit to download from. Uploads always target master.
     #[serde(default = "default_revision")]
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Arc<str>>,
+    /// Unique selection ID and parent relative to the original selection base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<(String, String)>,
     import_source: Vec<u8>,
     backup_key: Option<(String, u64)>,
 }
@@ -154,6 +159,8 @@ impl Job {
             is_image: false,
             conflict: Conflict::Resume,
             revision: default_revision(),
+            comparison: None,
+            folder: None,
             import_source: Vec::new(),
             backup_key: None,
         }
@@ -278,7 +285,73 @@ fn save(db: &Connection, job: &Job) -> Result<()> {
 }
 
 type Provider = dyn Fn(&str) -> Result<Client> + Send + Sync;
+type ComparisonRunner = fn(&Path, &str, Meter) -> Result<()>;
+
+/// A comparison batch shares queue controls and rate limits with regular jobs.
+#[derive(Clone)]
+pub struct Meter {
+    queue: Queue,
+    id: u64,
+    phase: Phase,
+    total: u64,
+    done: u64,
+    sampled: u64,
+    since: Instant,
+}
+
+impl Meter {
+    pub fn download_side(&self) -> Self {
+        Self {
+            phase: Phase::Download,
+            ..self.clone()
+        }
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        self.queue.wait(self.id)
+    }
+
+    pub fn advance(&mut self, bytes: u64) -> Result<()> {
+        let q = &self.queue;
+        q.wait(self.id)?;
+        let limit = if self.phase == Phase::Upload {
+            &q.0.upload_limit
+        } else {
+            &q.0.download_limit
+        };
+        self.done += bytes;
+        let delta = self.done - self.sampled;
+        loop {
+            let rate = limit.load(Ordering::Relaxed);
+            if rate == 0 || self.since.elapsed().as_secs_f64() * rate as f64 >= delta as f64 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+            q.wait(self.id)?;
+        }
+        if bytes > 0 {
+            q.0.comparison_bytes[usize::from(self.phase == Phase::Upload)]
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+        let elapsed = self.since.elapsed().as_secs_f64();
+        if elapsed >= 0.25 || bytes == 0 && delta > 0 {
+            q.progress(
+                self.id,
+                self.phase,
+                self.done.min(self.total),
+                self.total,
+                (delta as f64 / elapsed.max(0.001)) as u64,
+            );
+            self.since = Instant::now();
+            self.sampled = self.done;
+        }
+        Ok(())
+    }
+}
+
 struct Engine {
+    comparison_bytes: [AtomicU64; 2],
+    comparison: std::sync::OnceLock<ComparisonRunner>,
     data: PathBuf,
     exe: PathBuf,
     client: Box<Provider>,
@@ -319,6 +392,8 @@ impl Queue {
         Ok(Self(Arc::new(Engine {
             data,
             exe: std::path::absolute(aria2_exe)?,
+            comparison_bytes: Default::default(),
+            comparison: Default::default(),
             client: Box::new(client),
             records: Mutex::new(Records {
                 db,
@@ -333,6 +408,41 @@ impl Queue {
             segments: Mutex::new([1, 32, 64]),
             thresholds: Mutex::new([1, 100]),
         })))
+    }
+
+    pub fn take_comparison_bytes(&self) -> [u64; 2] {
+        self.0
+            .comparison_bytes
+            .each_ref()
+            .map(|n| n.swap(0, Ordering::Relaxed))
+    }
+
+    pub fn set_comparison_runner(&self, runner: ComparisonRunner) {
+        let _ = self.0.comparison.set(runner);
+    }
+
+    fn execute(&self, job: &Job) -> Result<()> {
+        let Some(payload) = &job.comparison else {
+            return task::run(self, job);
+        };
+        let runner = self.0.comparison.get().context("当前进程不支持目录比较")?;
+        runner(
+            &self.0.data,
+            payload,
+            Meter {
+                queue: self.clone(),
+                id: job.id,
+                total: job.total,
+                done: 0,
+                sampled: 0,
+                since: Instant::now(),
+                phase: if job.direction == Direction::Download {
+                    Phase::Download
+                } else {
+                    Phase::Upload
+                },
+            },
+        )
     }
 
     pub fn jobs(&self) -> Vec<Job> {
@@ -359,7 +469,20 @@ impl Queue {
         self.enqueue(job)
     }
 
-    pub fn enqueue_many(&self, mut jobs: Vec<Job>) -> Result<Vec<u64>> {
+    pub fn enqueue_many(&self, jobs: Vec<Job>) -> Result<Vec<u64>> {
+        self.insert_jobs(jobs, false)
+    }
+
+    /// Record files already committed in a shared small-file upload.
+    pub fn record_uploads(&self, jobs: Vec<Job>) -> Result<()> {
+        ensure!(
+            jobs.iter().all(|j| j.direction == Direction::Upload),
+            "需要上传记录"
+        );
+        self.insert_jobs(jobs, true).map(|_| ())
+    }
+
+    fn insert_jobs(&self, mut jobs: Vec<Job>, committed: bool) -> Result<Vec<u64>> {
         for job in &mut jobs {
             ensure!(
                 !job.remote.is_empty()
@@ -369,10 +492,10 @@ impl Queue {
                         .any(|p| matches!(p, "." | "..")),
                 "远端路径无效"
             );
-            if job.direction != Direction::Import {
+            if job.direction != Direction::Import && !job.local.as_os_str().is_empty() {
                 job.local = std::path::absolute(&job.local)?;
             }
-            if job.direction == Direction::Upload {
+            if !committed && job.direction == Direction::Upload && job.comparison.is_none() {
                 ensure!(job.local.is_file(), "上传的文件不存在");
                 job.total = job.local.metadata()?.len();
             }
@@ -403,6 +526,11 @@ impl Queue {
             job.active_since = None;
             job.error.clear();
             job.speed = 0;
+            if committed {
+                job.status = Status::Completed;
+                job.finished_at = job.created_at;
+                job.completed = job.total;
+            }
             save(&tx, job)?;
         }
         tx.commit()?;
@@ -577,7 +705,7 @@ impl Queue {
             let job = job.clone();
             let q = self.clone();
             thread::spawn(move || {
-                let result = task::run(&q, &job);
+                let result = q.execute(&job);
                 q.finish(job.id, result);
             });
         }

@@ -286,6 +286,12 @@ fn comparison_picks_cloud_folders_and_previews_only_selected_changes(
                     manager.update(cx, |s, cx| s.tick(cx));
                     w.render_frame(cx);
                     manager.read(cx).pending == 0
+                        && manager
+                            .read(cx)
+                            .queue
+                            .jobs()
+                            .iter()
+                            .all(|j| j.status.finished())
                 }) {
                     return;
                 }
@@ -369,6 +375,10 @@ fn comparison_picks_cloud_folders_and_previews_only_selected_changes(
         click(ui, "cmp-filter-2");
         ui.update(|_, cx| assert_eq!(manager.read(cx).compare.visible, [1, 3]));
         click(ui, "cmp-filter-0");
+        click(ui, "cmp-expand-0-2");
+        ui.update(|_, cx| assert_eq!(manager.read(cx).compare.visible, [2, 3, 0, 1]));
+        click(ui, "cmp-expand-0-2");
+        ui.update(|_, cx| assert_eq!(manager.read(cx).compare.visible, [2, 0, 1]));
         let body = ui.debug_bounds("cmp-body").unwrap();
         let left = ui.debug_bounds("cmp-cell-0-1").unwrap();
         let right = ui.debug_bounds("cmp-cell-1-1").unwrap();
@@ -410,6 +420,12 @@ fn comparison_picks_cloud_folders_and_previews_only_selected_changes(
             w.render_frame(cx);
         });
         click(ui, "cmp-apply");
+        ui.update(|_, cx| {
+            let s = manager.read(cx);
+            assert!(!s.compare.busy);
+            assert_eq!(s.queue.jobs().len(), 1);
+            assert!(s.status.contains("已添加任务"));
+        });
         wait(ui);
         assert_eq!(
             fs::read_to_string(b.path().join("a")).unwrap(),
@@ -471,4 +487,40 @@ fn windows_copy_rejects_case_collisions_before_writing_anything() {
     )
     .unwrap();
     assert!(Plan::build(&result, &[0, 1], Action::Copy(0)).is_err());
+}
+
+#[test]
+fn bidirectional_update_splits_without_unselected_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = align(
+        [local(dir.path()), cloud("test/r", "test")],
+        ["".into(), "head".into()],
+        [
+            vec![file("up", 20, ""), file("other", 33, "")],
+            vec![file("down", 10, "")],
+        ],
+        false,
+    )
+    .unwrap();
+    let jobs = Plan::build(
+        &result,
+        &[result.index["up"], result.index["down"]],
+        Action::Update(None),
+    )
+    .unwrap()
+    .into_jobs(&result)
+    .unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(
+        (jobs[0].direction, jobs[0].total),
+        (super::Direction::Upload, 20)
+    );
+    assert_eq!(
+        (jobs[1].direction, jobs[1].total),
+        (super::Direction::Download, 10)
+    );
+    assert!(
+        jobs.iter()
+            .all(|j| !j.comparison.as_ref().unwrap().contains("other"))
+    );
 }

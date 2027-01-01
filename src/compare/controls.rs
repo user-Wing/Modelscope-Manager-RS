@@ -16,6 +16,7 @@ impl Manager {
             ui.folder.clear();
         }
         let flat = !q.is_empty() || ui.filter != 0;
+        let mut children = HashMap::<&str, Vec<usize>>::new();
         for (i, row) in result.rows.iter().enumerate() {
             if !inside(&row.key, &ui.folder) || under(&ui.excluded, &row.key) {
                 continue;
@@ -35,11 +36,37 @@ impl Manager {
                 continue;
             }
             ui.scope.push(i);
-            if flat || parent(&row.key) == ui.folder {
+            if flat {
                 ui.visible.push(i);
+            } else {
+                let dir = parent(&row.key);
+                if dir == ui.folder || ui.expanded.contains(dir) {
+                    children.entry(dir).or_default().push(i);
+                }
             }
         }
-        ui.visible.sort_by_key(|&i| !result.rows[i].dir());
+        if flat {
+            return;
+        }
+        let mut stack = Vec::new();
+        let push = |dir: &str, stack: &mut Vec<usize>| {
+            if let Some(items) = children.get(dir) {
+                for folders in [false, true] {
+                    stack.extend(
+                        items
+                            .iter()
+                            .rev()
+                            .copied()
+                            .filter(|&i| result.rows[i].dir() == folders),
+                    );
+                }
+            }
+        };
+        push(&ui.folder, &mut stack);
+        while let Some(i) = stack.pop() {
+            ui.visible.push(i);
+            push(&result.rows[i].key, &mut stack);
+        }
     }
 
     fn reselect_comparison(&mut self, keys: &HashSet<String>, cx: &mut Cx) {
@@ -302,6 +329,7 @@ impl Manager {
         } else {
             self.compare.ends[picker.side] = Some(end);
             self.compare.folder.clear();
+            self.compare.expanded.clear();
             self.compare.ignored.clear();
             self.compare.excluded.clear();
             self.compare.filter = 0;
@@ -322,7 +350,7 @@ impl Manager {
         self.compare.busy = true;
         self.compare.dismiss();
         self.work(
-            "正在执行比较操作…",
+            "正在更新目录…",
             move || Ok(job(&cfg, &data)),
             |s, res, _| {
                 s.compare.busy = false;
@@ -483,6 +511,7 @@ impl Manager {
             "cmp-align" => {
                 ui.fold_case = !ui.fold_case;
                 ui.folder.clear();
+                ui.expanded.clear();
                 ui.excluded.clear();
                 ui.ignored.clear();
                 self.refresh_comparison(false);
@@ -509,7 +538,11 @@ impl Manager {
             }
             "cmp-apply" => {
                 let (r, plan) = ui.preview.take().context("请先预览变更")?;
-                self.comparison_write(move |cfg, data| plan.run(cfg, data, &r));
+                let jobs = plan.into_jobs(&r)?;
+                let count = self.queue.enqueue_many(jobs)?.len();
+                self.compare.dismiss();
+                self.jobs = self.queue.jobs();
+                self.note(format!("已添加任务 · {count} 个批次，完成后请刷新比较"));
             }
             "cmp-sync" => {
                 ui.sync_menu = true;
@@ -588,8 +621,7 @@ impl Manager {
                         Ok(queue.enqueue_many(jobs)?.len())
                     },
                     |s, count, _| {
-                        s.note(format!("已加入 {count} 个任务"));
-                        s.go(3);
+                        s.note(format!("已添加任务 · {count} 个文件"));
                         Ok(())
                     },
                 );

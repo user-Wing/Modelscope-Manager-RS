@@ -133,6 +133,18 @@ impl Manager {
             move || {
                 let mut small: Vec<(PathBuf, String)> = Vec::new();
                 let mut large: Vec<(PathBuf, String)> = Vec::new();
+                let group = uuid::Uuid::new_v4().to_string();
+                let upload = |local: &Path, remote: &str| {
+                    let mut j = Job::upload(&m.account, &m.repo.kind, &m.repo.id, remote, local);
+                    let relative = remote
+                        .strip_prefix(&folder)
+                        .unwrap_or(remote)
+                        .trim_start_matches('/');
+                    if let Some((dir, _)) = relative.rsplit_once('/') {
+                        j.folder = Some((group.clone(), dir.into()));
+                    }
+                    j
+                };
                 for p in paths {
                     let name = p
                         .file_name()
@@ -157,26 +169,40 @@ impl Manager {
                     q.enqueue_many(
                         large
                             .into_iter()
-                            .map(|(local, remote)| {
-                                Job::upload(&m.account, &m.repo.kind, &m.repo.id, &remote, local)
-                            })
+                            .map(|(local, remote)| upload(&local, &remote))
                             .collect(),
                     )?;
                 }
                 let report = if small.is_empty() {
                     None
                 } else {
-                    Some(client.upload_files_batch(&m.repo, &small, |_| Ok(()))?)
+                    let mut commits = 0;
+                    for chunk in small.chunks(100) {
+                        let records = chunk
+                            .iter()
+                            .map(|(local, remote)| -> Result<Job> {
+                                let mut job = upload(local, remote);
+                                job.total = local.metadata()?.len();
+                                Ok(job)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        commits += client
+                            .upload_files_batch(&m.repo, chunk, |_| Ok(()))?
+                            .commits;
+                        q.record_uploads(records)
+                            .context("已上传，但无法保存历史记录")?;
+                    }
+                    Some((small.len(), commits))
                 };
                 Ok((report, queued))
             },
             |s, (report, queued), cx| {
                 s.analytics = None;
-                let (mut parts, batched) = (Vec::new(), report.as_ref().map_or(0, |r| r.files));
-                if let Some(r) = report {
+                let (mut parts, batched) = (Vec::new(), report.map_or(0, |r| r.0));
+                if let Some((files, commits)) = report {
                     parts.push(format!(
                         "{} 个小文件已批量提交（{} 个提交）",
-                        r.files, r.commits
+                        files, commits
                     ));
                 }
                 if queued > 0 {
